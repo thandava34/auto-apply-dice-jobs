@@ -35,6 +35,10 @@ class ResumeKeywordScanner:
             from core.groq_resume_scorer import GroqResumeScorer
             if isinstance(self.groq_scorer, GroqResumeScorer):
                 GroqResumeScorer._CACHED_CALLS += 1
+            api_keys = getattr(self.groq_scorer, '_api_keys', []) if self.groq_scorer else []
+            if api_keys:
+                from core.llm_client import provider_for_key, record_llm_call
+                record_llm_call(provider_for_key(api_keys[0]), cached=True)
             with open(cache_path, 'r') as f:
                 return json.load(f)
                 
@@ -56,6 +60,10 @@ class ResumeKeywordScanner:
                 from core.groq_resume_scorer import GroqResumeScorer
                 if isinstance(self.groq_scorer, GroqResumeScorer):
                     GroqResumeScorer._CACHED_CALLS += 1
+                api_keys = getattr(self.groq_scorer, '_api_keys', []) if self.groq_scorer else []
+                if api_keys:
+                    from core.llm_client import provider_for_key, record_llm_call
+                    record_llm_call(provider_for_key(api_keys[0]), cached=True)
                 with open(cache_path, 'r') as f:
                     return json.load(f)
         else:

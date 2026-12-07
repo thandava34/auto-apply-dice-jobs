@@ -19,7 +19,7 @@ import threading
 import hashlib
 from pathlib import Path
 from core.run_checkpoint import recovery_settings
-from datetime import date
+from datetime import datetime, timezone
 from core.outreach.dedup_engine import DedupEngine
 from core.outreach.excel_store import OutreachExcelStore
 from core.outreach.email_engine import EmailEngine
@@ -37,7 +37,7 @@ _STOP_SENTINEL = object()
 
 
 def _clean_str(val) -> str:
-    """Convert pandas scalar to clean string; turn NaN/None → empty."""
+    """Convert pandas scalar to clean string; turn NaN/None -> empty."""
     s = str(val).strip()
     return "" if s.lower() == "nan" else s
 
@@ -67,11 +67,17 @@ class OutreachPipeline:
 
         self.target_resume_name = self.config.get("target_resume", "Auto-Match (AI)")
         self.use_ai_email = self.config.get("use_ai_email", False)
+        self.learning_engine = None
         from core.groq_config import get_groq_key
+        from core.llm_client import collect_api_keys
         groq_key = get_groq_key() or self.config.get("groq_api_key", "")
-        if self.use_ai_email and groq_key:
+        ai_keys = []
+        for k in ([groq_key] + collect_api_keys(config=self.config, config_dir=Path(__file__).resolve().parents[2] / "config")):
+            if k and k not in ai_keys:
+                ai_keys.append(k)
+        if self.use_ai_email and ai_keys:
             from core.outreach.ai_extractor import AIExtractor
-            self.ai_extractor = AIExtractor(groq_key, log_callback=print)
+            self.ai_extractor = AIExtractor(ai_keys, log_callback=print)
         else:
             self.ai_extractor = None
 
@@ -79,12 +85,19 @@ class OutreachPipeline:
         if self.target_resume_name == "Auto-Match (AI)":
             if profiles:
                 print("[Pipeline] Loading AI resume-picker (this may take ~30s first time)…")
+                if self.config.get('resume_selection_mode', 'combined') in {'combined', 'existing'}:
+                    from core.learning_engine import LearningEngine
+                    self.learning_engine = LearningEngine(
+                        self.config.get('learning_db_path', 'data/learning_v3.db')
+                    )
                 self.picker = ResumePicker(
                     self.profiles,
+                    settings=self.config,
                     semantic_enabled=self.config.get("semantic_enabled", True),
                     minimum_ats_fit=self.config.get(
                         "resume_minimum_ats_fit", self.config.get("min_match_score", 25)
                     ),
+                    learning_engine=self.learning_engine,
                 )
             else:
                 print("[Pipeline] WARNING: No resume profiles configured. Cannot auto-match.")
@@ -96,16 +109,19 @@ class OutreachPipeline:
         self.stop_flag = False
         self.pause_flag = False
         self.skip_flag = False
+        self.mail_review_pause = False
 
         # Lock protecting counter mutations and Excel I/O across threads (#17 #18)
         self._lock = threading.Lock()
 
         # ── Daily email cap enforcement ──────────────────────────────────
-        # Count how many emails we've already sent/drafted TODAY from Excel
+        # Capacity is based on the transactional UTC operation ledger. The
+        # workbook Date column records lead/export time and is not an action
+        # timestamp, so it must not decide whether another email is allowed.
         self.daily_cap = int(self.config.get("daily_cap", 50))
-        self._today_sent = self._count_today_sent()
+        self._today_sent = self.state.outreach_capacity_today()
         self._today_reserved = 0
-        self._counter_date = date.today()
+        self._counter_date = datetime.now(timezone.utc).date()
         print(f"[Pipeline] Daily cap: {self.daily_cap} | Already sent today: {self._today_sent}")
 
         # ── Per-cycle send budget ────────────────────────────────────────
@@ -127,6 +143,7 @@ class OutreachPipeline:
         self.stop_flag = False
         self.pause_flag = False
         self.skip_flag = False
+        self.mail_review_pause = False
         if not hasattr(self, 'email_thread') or not self.email_thread.is_alive():
             if getattr(self, '_shutdown_complete', False):
                 raise RuntimeError('This pipeline is closed; create a new pipeline before starting work')
@@ -162,17 +179,20 @@ class OutreachPipeline:
             self.email_thread.join(timeout=max(1.0, min(timeout, 10.0)))
         if self.email_thread.is_alive() or getattr(self, '_dispatch_in_progress', False):
             raise RuntimeError('Shutdown pending: the current provider operation has not finished. Resources remain open.')
+        self.retry_exports()
         self.excel.flush()
         self.state.end_run(self.run_id, "completed" if not self.email_queue.unfinished_tasks else "interrupted")
         self.dedup.close()
+        if self.learning_engine is not None:
+            self.learning_engine.close()
         self.state.close()
         self._shutdown_complete = True
 
     def _refresh_daily_counter_locked(self):
-        current_date = date.today()
+        current_date = datetime.now(timezone.utc).date()
         if current_date != self._counter_date:
             self._counter_date = current_date
-            self._today_sent = self._count_today_sent()
+            self._today_sent = self.state.outreach_capacity_today()
             self._today_reserved = 0
 
     def _reserve_capacity(self) -> str | None:
@@ -199,14 +219,20 @@ class OutreachPipeline:
     def _safe_finalize_outreach(self, message_key: str, status: str, error: str = ""):
         try:
             self.state.finalize_outreach(message_key, status, error)
-            receipt = getattr(self.email_engine, 'last_provider_receipt', None)
-            if status.lower() in {'sent', 'draft'} and receipt:
-                self.state.audit('provider_receipt', self.run_id, message_key, receipt)
         except Exception as exc:
             self.stop_flag = True
             self.pause_flag = True
             if hasattr(self.email_engine, 'log'):
                 self.email_engine.log(f"[Pipeline] State finalization error for {message_key}: {exc}")
+            return False
+        try:
+            receipt = getattr(self.email_engine, 'last_provider_receipt', None)
+            if status.lower() in {'sent', 'draft'} and receipt:
+                self.state.audit('provider_receipt', self.run_id, message_key, receipt)
+        except Exception:
+            if hasattr(self.email_engine, 'log'):
+                self.email_engine.log('Mailbox outcome saved; receipt audit could not be recorded.')
+        return True
 
     def _append_excel_safely(self, record: dict):
         try:
@@ -231,6 +257,10 @@ class OutreachPipeline:
 
 
     def _dispatch_message(self, key, record, resume, body, subject):
+        if record.get('ATS Resume Hash'):
+            from core.ats_resume_bank import verify_identity
+            if not verify_identity(resume, record['ATS Resume Hash']):
+                return 'Needs Review: Resume changed after ATS assessment; compare again'
         payload = {'record': dict(record), 'resume': resume, 'body': body, 'subject': subject,
                    'provider': self.config.get('email_provider'), 'mode': self.config.get('send_mode', 'draft')}
         from core.run_checkpoint import recovery_settings
@@ -286,7 +316,7 @@ class OutreachPipeline:
                 raw_job["Status"]      = "Skipped (User)"
                 raw_job["Email Sent?"] = "No"
                 if hasattr(self.email_engine, 'log'):
-                    self.email_engine.log(f"[Pipeline] ⏭ Skipped email drafting for: {title}")
+                    self.email_engine.log(f"[Pipeline] [SKIP] Skipped email drafting for: {title}")
                 self._append_excel_safely(raw_job)
                 self._finish_capacity(False)
                 self._safe_finalize_outreach(message_key, "skipped", "Skipped by user")
@@ -302,7 +332,10 @@ class OutreachPipeline:
                     raw_job["Email Sent?"] = "Yes" if send_status == "Sent" else "Drafted"
                     self._finish_capacity(True)
                     capacity_finished = True
-                    self._safe_finalize_outreach(message_key, send_status)
+                    if not self._safe_finalize_outreach(message_key, send_status):
+                        self.mail_review_pause = True
+                        self.email_queue.task_done()
+                        continue  # Durable intent blocks replay even if outcome persistence failed.
                     try:
                         self.dedup.log_sent_job(
                             recruiter_email, company, title,
@@ -315,14 +348,22 @@ class OutreachPipeline:
                         if hasattr(self.email_engine, 'log'):
                             self.email_engine.log(f"[Pipeline] Legacy dedup mirror error: {dedup_error}")
                     if hasattr(self.email_engine, 'log'):
-                        self.email_engine.log(f"[Pipeline] ✅ {send_status}: {title}")
+                        self.email_engine.log(f"[Pipeline] [SUCCESS] {send_status}: {title}")
+                elif str(send_status).startswith("Needs Review:"):
+                    self._finish_capacity(False)
+                    capacity_finished = True
+                    self._safe_finalize_outreach(message_key, 'needs_review', str(send_status))
+                    raw_job['Status'] = str(send_status)
+                    raw_job['Email Sent?'] = 'Review'
                 elif str(send_status).startswith("Unconfirmed:"):
                     self._finish_capacity(True)
                     capacity_finished = True
                     self._safe_finalize_outreach(message_key, "unconfirmed", str(send_status))
                     raw_job["Status"] = str(send_status)
                     raw_job["Email Sent?"] = "Review"
+                    self.mail_review_pause = True
                     self.pause_flag = True
+                    self.stop_flag = True
                     self.email_engine.log("[Pipeline] Paused: verify the uncertain mail outcome before continuing.")
                 else:
                     self._finish_capacity(False)
@@ -331,7 +372,10 @@ class OutreachPipeline:
                     raw_job["Status"]      = f"Error: {send_status}"
                     raw_job["Email Sent?"] = "No"
                     if hasattr(self.email_engine, 'log'):
-                        self.email_engine.log(f"[Pipeline] ❌ Failed: {title} → {send_status}")
+                        self.email_engine.log(f"[Pipeline] [FAIL] Failed: {title} -> {send_status}")
+                    if 'a compose window is already open' in str(send_status).lower():
+                        self.mail_review_pause = True
+                        self.stop_flag = True
 
             except Exception as e:
                 if not capacity_finished:
@@ -340,7 +384,7 @@ class OutreachPipeline:
                 raw_job["Status"] = f"Error: {e}"
                 raw_job["Email Sent?"] = "No"
                 if hasattr(self.email_engine, 'log'):
-                    self.email_engine.log(f"[Pipeline] ❌ Exception: {e}")
+                    self.email_engine.log(f"[Pipeline] [FAIL] Exception: {e}")
 
             # Save to Excel under lock so process_pending_emails cannot race (#18)
             try:
@@ -419,38 +463,6 @@ class OutreachPipeline:
                     )
         return len(records), failures
 
-    def _count_today_sent(self) -> int:
-        """Count emails already sent/drafted today to enforce the daily cap."""
-        from openpyxl import load_workbook
-        from datetime import date
-        if not os.path.exists(self.excel.filepath):
-            return 0
-        wb = None
-        try:
-            wb = load_workbook(self.excel.filepath, read_only=True, data_only=True)
-            ws = wb.active
-            headers = [cell.value for cell in next(ws.iter_rows(min_row=1, max_row=1))]
-            if "Date" not in headers or "Email Sent?" not in headers:
-                return 0
-            date_col  = headers.index("Date")
-            sent_col  = headers.index("Email Sent?")
-            today_str = date.today().strftime("%Y-%m-%d")
-            count = 0
-            for row in ws.iter_rows(min_row=2, values_only=True):
-                date_val = str(row[date_col]) if row[date_col] is not None else ""
-                sent_val = str(row[sent_col]) if row[sent_col] is not None else ""
-                if date_val.startswith(today_str) and sent_val in ("Yes", "Drafted"):
-                    count += 1
-            return count
-        except Exception:
-            return 0
-        finally:
-            if wb is not None:
-                try:
-                    wb.close()
-                except Exception:
-                    pass
-
     # ------------------------------------------------------------------
     # Single job processor (called during scraping)
     # ------------------------------------------------------------------
@@ -470,7 +482,7 @@ class OutreachPipeline:
 
         recruiter_email = raw_job.get("Recruiter Email", "").strip()
         if recruiter_email and is_email_blocked(recruiter_email, excluded_domains, excluded_addresses):
-            print(f"[Pipeline] 🛡️ Stripped blocked email '{recruiter_email}' from To field.")
+            print(f"[Pipeline] [SHIELD] Stripped blocked email '{recruiter_email}' from To field.")
             recruiter_email = ""
             raw_job["Recruiter Email"] = ""
 
@@ -536,8 +548,11 @@ class OutreachPipeline:
         title = raw_job['Job Title'] = fields.title
         raw_job['Location'] = fields.location
         best_profile = self._pick_profile(title, desc, raw_job=raw_job)
+        if not best_profile and self.config.get('resume_selection_mode', 'ats') != 'existing':
+            return self._hold_job(raw_job, 'No eligible ATS resume; review resume bank assessment')
         raw_job["Resume Used"] = best_profile.get("name", "Default") if best_profile else "None"
         raw_job["Draft/Sent"]  = self.config.get("send_mode", "draft")
+        self.state.upsert_job(hash_val, 'nvoids', raw_job)
 
         # 4. Scrape-only path (queue for later email). CC/BCC were already
         # filtered above and must not be overwritten with unfiltered values.
@@ -633,6 +648,16 @@ class OutreachPipeline:
                 problems.append(message)
             elif not os.path.isfile(engine._gmail_oauth_paths()[1]):
                 problems.append('Connect Gmail API in Email Config before starting a batch.')
+        if self.config.get('email_provider') in {'outlook_api', 'outlook_graph'}:
+            if (str(self.config.get('send_mode', 'draft')).lower() == 'send'
+                    and self.config.get('_outlook_send_approved') is not True):
+                problems.append('Approve the Outlook API send run or switch to Draft mode.')
+            engine = EmailEngine(self.config)
+            valid, message = engine.outlook_graph_configuration_status()
+            if not valid:
+                problems.append(message)
+            elif not engine.outlook_graph_has_cached_account():
+                problems.append('Connect Outlook API in Email Config before starting a batch.')
         if self.config.get('require_resume_attachment', True):
             if self.target_resume_name != 'Auto-Match (AI)':
                 if not self._resolve_resume_path(self.target_resume_name):
@@ -641,7 +666,7 @@ class OutreachPipeline:
                 problems.append('No valid resume files are configured.')
         return problems
 
-    def process_pending_emails(self, log_ui=print):
+    def process_pending_emails(self, log_ui=print, progress_callback=None):
         """
         Read all 'Pending Sending' rows from Excel and draft/send each one.
         Uses a single Excel read + batch status map to avoid O(N²) writes.
@@ -670,13 +695,24 @@ class OutreachPipeline:
         # Excluded statuses: rows already Skipped, already Called, Skipped to Contact,
         # Call Pending (phone-only — no email to draft), or No Email Found (can never be emailed).
         _EXCLUDE_STATUSES = {"Called", "Skipped to Contact", "Call Pending", "No Email Found"}
+        statuses = df["Status"].astype(str)
+        email_outcomes = df["Email Sent?"].astype(str)
+        retry_ats_holds = (
+            bool(self.config.get('draft_best_available_resume', False))
+            and str(self.config.get('send_mode', 'draft')).strip().lower() == 'draft'
+        )
+        ats_hold = (
+            statuses.str.startswith('Needs Review: No eligible ATS resume', na=False)
+            & email_outcomes.eq('Review')
+        ) if retry_ats_holds else pd.Series(False, index=df.index)
         pending = df[
-            ~df["Email Sent?"].isin(["Yes", "Drafted", "Review"]) &
+            (~email_outcomes.isin(["Yes", "Drafted", "Review"]) | ats_hold) &
             ~df["Status"].astype(str).str.contains("Skipped", na=False) &
             ~df["Status"].astype(str).str.match(r'^(?:Called|Skipped to Contact|Call Pending|No Email Found|Unconfirmed:|Sent$|Draft(?:ed)?$)', na=False, case=False)
         ]
         # Retired approval records stay held; removing the screen is not consent to send them.
-        pending = pending[~pending['Status'].astype(str).str.startswith(('Awaiting Review', 'Needs Review'))]
+        held = pending['Status'].astype(str).str.startswith(('Awaiting Review', 'Needs Review'))
+        pending = pending[~held | ats_hold.reindex(pending.index, fill_value=False)]
         result.selected = len(pending)
         
         if pending.empty:
@@ -702,19 +738,42 @@ class OutreachPipeline:
             )
             pending = pending.sort_values("_sort_dt", ascending=False, na_position="last")
             pending = pending.drop(columns=["_sort_dt"])
-            log_ui(f"[Pipeline] 📅 Pending rows sorted newest-first by Posted Date.")
+            log_ui(f"[Pipeline] Pending rows sorted newest-first by Posted Date.")
 
 
         log_ui(f"[Pipeline] Found {len(pending)} pending email(s) to process…")
 
         # Collect updates in memory; apply in one batch write at the end
-        updates: dict[str, tuple[str, str]] = {}  # hash → (status, email_sent)
+        updates: dict[str, tuple[str, str]] = {}  # hash -> (status, email_sent)
         processed = 0
+        total_pending = len(pending)
 
-        for _, row in pending.iterrows():
+        def _notify(kind, unit_key=None, role_name="", resume_name=""):
+            if progress_callback is None:
+                return
+            try:
+                progress_callback(
+                    kind,
+                    total=total_pending,
+                    unit_key=unit_key,
+                    role=role_name,
+                    resume=resume_name,
+                    counters={
+                        "drafted": result.drafted,
+                        "sent": result.sent,
+                        "review": result.unconfirmed,
+                        "failed": result.failed,
+                    },
+                )
+            except Exception:
+                pass
+
+        _notify("started")
+
+        for row_idx, (_, row) in enumerate(pending.iterrows()):
             while getattr(self, 'pause_flag', False) and not getattr(self, 'stop_flag', False):
                 import time
-                time.sleep(1)
+                time.sleep(0.15)
                 
             if getattr(self, 'stop_flag', False):
                 log_ui("[Pipeline] Stop requested. Halting email batch early.")
@@ -736,6 +795,7 @@ class OutreachPipeline:
                 log_ui(f"[Pipeline] \u23ed Skipped drafting for: {title}")
                 updates[dedup_hash] = ("Skipped (User)", "No")
                 result.skipped += 1
+                _notify("item", dedup_hash or f"row-{row_idx}", title, "")
                 continue
 
             if not recruiter_email:
@@ -744,13 +804,14 @@ class OutreachPipeline:
                 # from every future pending run instead of looping forever.
                 updates[dedup_hash] = ("Skipped (No Email)", "No")
                 result.skipped += 1
+                _notify("item", dedup_hash or f"row-{row_idx}", title, "")
                 continue
 
             # Check excluded emails (domain + exact address) — filter out from To, CC, BCC
             excluded_domains   = self.config.get("excluded_vendor_domains", "")
             excluded_addresses = self.config.get("excluded_email_addresses", "")
             if recruiter_email and is_email_blocked(recruiter_email, excluded_domains, excluded_addresses):
-                log_ui(f"[Pipeline] 🛡️ Stripped blocked email '{recruiter_email}' from To field for '{title}'.")
+                log_ui(f"[Pipeline] [SHIELD] Stripped blocked email '{recruiter_email}' from To field for '{title}'.")
                 recruiter_email = ""
 
             if not recruiter_email:
@@ -759,6 +820,7 @@ class OutreachPipeline:
                 log_ui(f"[Pipeline] Skipping email for '{title}' — no valid recruiter email after filtering (status: {new_status}).")
                 updates[dedup_hash] = (new_status, "No")
                 result.skipped += 1
+                _notify("item", dedup_hash or f"row-{row_idx}", title, "")
                 continue
 
             raw_job = {
@@ -773,6 +835,8 @@ class OutreachPipeline:
                 "Description":    _clean_str(row.get("Description", "")),
                 "Job URL":        _clean_str(row.get("Job URL", row.get("URL", ""))),
                 "Dedup Hash":     dedup_hash,
+                "Resume Used":    _clean_str(row.get("Resume Used", "")),
+                "Resume Selection": _clean_str(row.get("Resume Selection", "")),
             }
 
             # Resolve resume path
@@ -788,10 +852,22 @@ class OutreachPipeline:
             except ValueError as exc:
                 updates[dedup_hash] = ('Needs Review: ' + str(exc), 'Review')
                 result.unconfirmed += 1
+                _notify("item", dedup_hash or f"row-{row_idx}", title, "")
                 continue
             best_profile = self._pick_profile(title, raw_job['Description'], raw_job=raw_job)
+            if not best_profile and self.config.get('resume_selection_mode', 'ats') != 'existing':
+                updates[dedup_hash] = ('Needs Review: No eligible ATS resume; review resume bank assessment', 'Review')
+                self.state.upsert_job(dedup_hash, 'nvoids', raw_job)
+                result.unconfirmed += 1
+                _notify("item", dedup_hash or f"row-{row_idx}", title, "")
+                continue
             resume_path = best_profile.get('file_path', '') if best_profile else ''
             raw_job['Resume Used'] = best_profile.get('name', '') if best_profile else ''
+            log_ui(
+                f"[Pipeline] Selected resume [{row_idx + 1}/{total_pending}] -> {title} "
+                f"({company or 'Company'}) | Resume: {raw_job['Resume Used'] or 'Default'}"
+            )
+            _notify("item_start", dedup_hash or f"row-{row_idx}", title, raw_job['Resume Used'])
 
 
             cap_status = self._reserve_capacity()
@@ -811,6 +887,7 @@ class OutreachPipeline:
                     break
                 result.skipped += 1
                 updates[dedup_hash] = (state_cap_status, "No")
+                _notify("item", dedup_hash or f"row-{row_idx}", title, raw_job.get('Resume Used', ''))
                 continue
             self.state.put_outreach(
                 dedup_hash, dedup_hash, self.run_id, "sending", raw_job, subject, resume_path
@@ -823,14 +900,14 @@ class OutreachPipeline:
 
             scraped_dt = _clean_str(row.get("Date", ""))
             posted_dt  = _clean_str(row.get("Posted Date", ""))
-            date_info  = f" | 📅 Scraped: {scraped_dt or 'N/A'} | 🕒 Posted: {posted_dt or 'N/A'}"
+            date_info  = f" | Scraped: {scraped_dt or 'N/A'} | Posted: {posted_dt or 'N/A'}"
 
             phone_num = _clean_str(row.get("Phone", ""))
             if phone_num:
                 log_ui("BLINK_UI_PHONE_DETECTED")
-                log_ui(f"[Pipeline] Drafting [{processed + 1}/{len(pending)}] → {title} ({company}){date_info} (Phone: {phone_num})")
+                log_ui(f"[Pipeline] Drafting [{processed + 1}/{len(pending)}] -> {title} ({company}){date_info} (Phone: {phone_num})")
             else:
-                log_ui(f"[Pipeline] Drafting [{processed + 1}/{len(pending)}] → {title} ({company}){date_info}")
+                log_ui(f"[Pipeline] Drafting [{processed + 1}/{len(pending)}] -> {title} ({company}){date_info}")
             try:
                 send_status = self._dispatch_message(dedup_hash, raw_job, resume_path, body, subject)
             except Exception as e:
@@ -838,7 +915,11 @@ class OutreachPipeline:
 
             if send_status in ("Sent", "Draft", "Draft (Not Sent via SMTP)"):
                 self._finish_capacity(True)
-                self._safe_finalize_outreach(dedup_hash, send_status)
+                if not self._safe_finalize_outreach(dedup_hash, send_status):
+                    result.stop_reason = 'Unconfirmed mail outcome; review before retrying'
+                    result.unconfirmed += 1
+                    _notify("item", dedup_hash or f"row-{row_idx}", title, raw_job.get('Resume Used', ''))
+                    break
                 updates[dedup_hash] = (send_status, "Yes" if send_status == "Sent" else "Drafted")
                 try:
                     self.dedup.log_sent_job(
@@ -850,13 +931,18 @@ class OutreachPipeline:
                     )
                 except Exception as dedup_error:
                     log_ui(f"[Pipeline] Legacy dedup mirror error: {dedup_error}")
-                log_ui(f"[Pipeline] ✅ {send_status}: {title}")
+                log_ui(f"[Pipeline] [SUCCESS] {send_status}: {title}")
                 processed += 1
                 if send_status == 'Sent':
                     result.sent += 1
                 else:
                     result.drafted += 1
 
+            elif str(send_status).startswith("Needs Review:"):
+                self._finish_capacity(False)
+                self._safe_finalize_outreach(dedup_hash, 'needs_review', str(send_status))
+                updates[dedup_hash] = (str(send_status), 'Review')
+                result.unconfirmed += 1
             elif str(send_status).startswith("Unconfirmed:"):
                 self._finish_capacity(True)
                 self._safe_finalize_outreach(dedup_hash, "unconfirmed", str(send_status))
@@ -864,16 +950,23 @@ class OutreachPipeline:
                 result.unconfirmed += 1
                 result.stop_reason = 'Unconfirmed mail outcome; review before retrying'
                 log_ui(f"[Pipeline] Needs review: {title}. Batch stopped to avoid duplicates.")
+                _notify("item", dedup_hash or f"row-{row_idx}", title, raw_job.get('Resume Used', ''))
                 break
             else:
                 self._finish_capacity(False)
                 self._safe_finalize_outreach(dedup_hash, "failed", str(send_status))
                 updates[dedup_hash] = (f"Error: {send_status}", "No")
                 result.failed += 1
-                log_ui(f"[Pipeline] ❌ Failed: {title} → {send_status}")
+                log_ui(f"[Pipeline] [FAIL] Failed: {title} -> {send_status}")
                 if EmailEngine._is_gmail_auth_error(Exception(send_status)) or 're-authorize' in str(send_status).lower():
                     result.stop_reason = 'Account needs reconnection'
+                    _notify("item", dedup_hash or f"row-{row_idx}", title, raw_job.get('Resume Used', ''))
                     break
+                if 'a compose window is already open' in str(send_status).lower():
+                    result.stop_reason = 'An editor is still open; check Drafts and close it before continuing'
+                    _notify("item", dedup_hash or f"row-{row_idx}", title, raw_job.get('Resume Used', ''))
+                    break
+            _notify("item", dedup_hash or f"row-{row_idx}", title, raw_job.get('Resume Used', ''))
 
         # ── Batch-write all status updates in one Excel round-trip under lock (#18 #21) ──
         if updates:
@@ -898,8 +991,11 @@ class OutreachPipeline:
                         log_ui(f"[Pipeline] Warning: could not write batch status updates to Excel after 2 attempts: {e}")
                         result.stop_reason = 'Workbook update failed; check SQLite outcomes before retrying'
 
-        log_ui(f"[Pipeline] Done. Processed {processed}/{len(pending)} email(s).")
         result.finish()
+        if result.stop_reason == 'Complete':
+            log_ui(f"[Pipeline] Done. Processed {processed}/{len(pending)} email(s).")
+        else:
+            log_ui(f"[Pipeline] Halted ({result.stop_reason}). Processed {processed}/{len(pending)} email(s).")
         self.retry_exports()
         log_ui(result.summary())
         self.state.audit('batch_summary', self.run_id, details=result.__dict__)
@@ -911,9 +1007,19 @@ class OutreachPipeline:
 
     def _pick_profile(self, title: str, desc: str, raw_job: dict = None):
         """Return the best matching resume profile dict, or None."""
-        if self.target_resume_name != "Auto-Match (AI)":
+        explicit_name = self.target_resume_name
+        selection_mode = 'Manually selected'
+        if explicit_name == "Auto-Match (AI)" and isinstance(raw_job, dict):
+            if str(raw_job.get('Resume Selection') or '').strip() == 'User reviewed' and str(raw_job.get('Resume Used') or '').strip():
+                explicit_name = str(raw_job.get('Resume Used')).strip()
+                selection_mode = 'User reviewed'
+        if explicit_name != "Auto-Match (AI)":
+            if raw_job is not None:
+                raw_job.pop('ATS Resume Hash', None)
+                raw_job.pop('ATS Resume Profile ID', None)
+                raw_job['Resume Selection'] = selection_mode
             # Case-insensitive match first
-            target_lower = self.target_resume_name.lower()
+            target_lower = explicit_name.lower()
             best_p = None
             for p in self.profiles:
                 if p.get("name", "").lower() == target_lower:
@@ -921,12 +1027,18 @@ class OutreachPipeline:
                     break
             if not best_p:
                 print(
-                    f"[Pipeline] Configured resume profile '{self.target_resume_name}' was not found; "
+                    f"[Pipeline] Configured resume profile '{explicit_name}' was not found; "
                     "the message will fail closed instead of attaching a different resume."
                 )
 
             # Calculate match details even for fixed resume so the user can see matched skills
             if best_p and raw_job is not None:
+                from core.ats_resume_bank import file_hash
+                try:
+                    raw_job['ATS Resume Hash'] = file_hash(best_p.get('file_path') or '')
+                    raw_job['ATS Resume Profile ID'] = best_p.get('id')
+                except (OSError, ValueError, TypeError):
+                    return None
                 try:
                     from core.matcher import ResumeMatcher
                     temp_matcher = ResumeMatcher([best_p])
@@ -974,7 +1086,7 @@ class OutreachPipeline:
             chosen = random.choice(templates_list)
             template = chosen.get("body", "")
             if hasattr(self.email_engine, 'log'):
-                self.email_engine.log(f"[Template Engine] 🎲 Randomly selected template: '{chosen.get('name', 'Template')}'")
+                self.email_engine.log(f"[Template Engine] [RANDOM] Randomly selected template: '{chosen.get('name', 'Template')}'")
         elif templates_list:
             for t in templates_list:
                 if str(t.get("id")) == selected_id:
@@ -1004,16 +1116,16 @@ class OutreachPipeline:
         keywords       = raw_job.get("Keywords", "") or ""
         location       = fields.location
 
+        html_template = (self.config.get("email_provider") in {"outlook_api", "outlook_graph"}
+                         and self.config.get("outlook_api_html_body") is True)
+        from html import escape
+        values = {"job_title": clean_title, "company_name": company, "company": company,
+                  "recruiter_name": recruiter_name, "keywords": keywords, "location": location}
+
         def _fill(text: str) -> str:
-            return (
-                text
-                .replace("{job_title}", clean_title)
-                .replace("{company_name}", company)
-                .replace("{company}", company)
-                .replace("{recruiter_name}", recruiter_name)
-                .replace("{keywords}", keywords)
-                .replace("{location}", location)
-            )
+            return re.sub(r"\{(" + "|".join(values) + r")\}",
+                          lambda match: escape(values[match[1]]) if html_template else values[match[1]],
+                          text)
 
         body = _fill(template)
 
@@ -1036,9 +1148,10 @@ class OutreachPipeline:
                     # Strip any greeting the AI added despite instructions
                     ai_body_clean = re.sub(r'(?i)^(hi|hello|dear)\s+[^,\n]+,?\s*\n+', '', ai_body_clean.strip(), flags=re.MULTILINE)
                     body = f"Hi {recruiter_name},\n\n{ai_body_clean.strip()}{signature}"
+                    if html_template:
+                        body = escape(body).replace("\n", "<br>")
 
         # Subject: use configurable subject_template, fallback to a sensible default.
-        # NOTE: Default deliberately matches the UI default (outreach_ui.py line 160)
         # so first-time users don't get the spammy "({location}) – {keywords}" suffix.
         subject_template = self.config.get(
             "subject_template",

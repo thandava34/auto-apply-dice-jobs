@@ -2,12 +2,28 @@ import pandas as pd
 import os
 import datetime
 import threading
+import json
 
 COLUMNS = [
     "Date", "Posted Date", "Job Title", "Company", "Location", "Keywords", "Recruiter Name", "Recruiter Email",
     "Phone", "Status", "Resume Used", "Email Sent?",
     "Draft/Sent", "CC", "BCC", "Source", "Dedup Hash", "Job URL", "Description", "Phone Status"
 ]
+
+
+def _excel_scalar(value):
+    """Return an Excel-safe scalar without losing structured audit evidence."""
+    if isinstance(value, (dict, list, tuple, set)):
+        value = json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
+    if value is None:
+        return ''
+    if isinstance(value, str) and len(value) > 32000:
+        return value[:31940] + ' … [truncated; full value retained in SQLite]'
+    return value
+
+
+def _excel_record(record):
+    return {key: _excel_scalar(value) for key, value in dict(record).items()}
 
 class OutreachExcelStore:
     """
@@ -72,7 +88,7 @@ class OutreachExcelStore:
             return
         # Any read failure propagates. Never reinterpret a failed read as empty.
         existing = pd.read_excel(self.filepath, engine='openpyxl') if os.path.exists(self.filepath) else pd.DataFrame(columns=COLUMNS)
-        combined = pd.concat([existing, pd.DataFrame(self._pending)], ignore_index=True)
+        combined = pd.concat([existing, pd.DataFrame([_excel_record(r) for r in self._pending])], ignore_index=True)
         for column in COLUMNS:
             if column not in combined:
                 combined[column] = ''
@@ -81,7 +97,7 @@ class OutreachExcelStore:
 
     def export_record(self, record):
         """Idempotent export retry; update one exact key or append a new row."""
-        record = dict(record)
+        record = _excel_record(record)
         if 'URL' in record:
             record.setdefault('Job URL', record.pop('URL'))
         with self._lock:
@@ -100,11 +116,12 @@ class OutreachExcelStore:
                     if column not in df:
                         df[column] = ''
                     df[column] = df[column].astype(object)
-                    df.loc[mask, column] = value
+                    row_index = df.index[mask][0]
+                    df.at[row_index, column] = _excel_scalar(value)
             else:
                 record.setdefault('Date', datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
                 record.setdefault('Source', 'Nvoids')
-                df = pd.concat([df, pd.DataFrame([record])], ignore_index=True)
+                df = pd.concat([df, pd.DataFrame([_excel_record(record)])], ignore_index=True)
             self._save_dataframe_safely(df, self.filepath)
 
     # ------------------------------------------------------------------
@@ -118,7 +135,7 @@ class OutreachExcelStore:
         """
         with self._lock:
             self._load_hashes()
-            record = dict(record)  # don't mutate caller's dict
+            record = _excel_record(record)  # don't mutate caller's dict
             record["Date"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             # Normalise key names
             record.setdefault("Job URL", record.pop("URL", ""))
@@ -285,5 +302,45 @@ class OutreachExcelStore:
             df.loc[mask, "Status"] = new_status
             df.loc[mask, "Email Sent?"] = email_sent
             df.loc[mask, "Draft/Sent"] = normalized
+            self._save_dataframe_safely(df, self.filepath)
+            return changed
+
+    def resolve_email_records(
+        self,
+        dedup_hashes: list[str],
+        *,
+        status: str,
+        email_sent: str,
+        resume_used: str | None = None,
+        resume_selection: str | None = None,
+        draft_sent: str | None = None,
+    ) -> list[dict]:
+        """Update specific outreach rows identified by Dedup Hash atomically."""
+        wanted = {str(k or "").strip() for k in (dedup_hashes or []) if str(k or "").strip()}
+        if not wanted:
+            return []
+        with self._lock:
+            self._flush_to_disk()
+            if not os.path.exists(self.filepath):
+                return []
+            df = pd.read_excel(self.filepath, engine="openpyxl")
+            for column, default in (
+                ("Dedup Hash", ""), ("Status", ""), ("Email Sent?", "No"),
+                ("Resume Used", ""), ("Resume Selection", ""), ("Draft/Sent", ""),
+            ):
+                if column not in df.columns:
+                    df[column] = default
+            mask = df["Dedup Hash"].fillna("").astype(str).str.strip().isin(wanted)
+            if not mask.any():
+                return []
+            df.loc[mask, "Status"] = status
+            df.loc[mask, "Email Sent?"] = email_sent
+            if resume_used:
+                df.loc[mask, "Resume Used"] = resume_used
+            if resume_selection is not None:
+                df.loc[mask, "Resume Selection"] = resume_selection
+            if draft_sent is not None:
+                df.loc[mask, "Draft/Sent"] = draft_sent
+            changed = df.loc[mask].to_dict(orient="records")
             self._save_dataframe_safely(df, self.filepath)
             return changed

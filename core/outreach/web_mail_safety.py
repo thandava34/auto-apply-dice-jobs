@@ -20,6 +20,24 @@ def xpath_literal(value):
 
 class WebMailSafety:
     @staticmethod
+    def outlook_action(root, labels):
+        """Identify one exact, enabled action inside this Outlook compose."""
+        tests = ' or '.join(f'@aria-label={xpath_literal(label)} or @title={xpath_literal(label)} '
+                            f'or @name={xpath_literal(label)} or normalize-space(.)={xpath_literal(label)}'
+                            for label in labels)
+        buttons = [e for e in root.find_elements("xpath", f".//button[{tests}]")
+                   if e.is_displayed() and e.is_enabled()]
+        return buttons[0] if len(buttons) == 1 else None
+
+    @staticmethod
+    def compose_closed(subject):
+        from selenium.common.exceptions import StaleElementReferenceException
+        try:
+            return not subject.is_displayed()
+        except StaleElementReferenceException:
+            return True
+
+    @staticmethod
     def close_saved_zoho_compose(driver, root, timeout=10):
         """Close only the tab owning an already verified saved compose, never discard."""
         control = driver.execute_script("""
@@ -87,7 +105,7 @@ class WebMailSafety:
             let el = arguments[0].parentElement;
             while (el && el.tagName !== 'BODY' && el.tagName !== 'HTML') {
                 const editor = el.querySelector('[contenteditable="true"], iframe');
-                const to = el.querySelector('[name="to"], [aria-label="To"], [aria-label="To line"], [aria-label="To Recipients"], #toAdd, #toEmailId, [email], [data-hovercard-id]');
+                const to = el.querySelector('[name="to"], [aria-label="To"], [aria-label="To "], [aria-label="To line"], [aria-label="To Recipients"], #toAdd, #toEmailId, [email], [data-hovercard-id]');
                 if (editor && to) {
                     // Zoho's saved-state/Send toolbar is the sibling of zmCompose.
                     if (el.classList.contains('zmCompose') && el.parentElement.classList.contains('zmAppContent'))
@@ -101,6 +119,32 @@ class WebMailSafety:
         if root is None:
             raise ValueError("Could not isolate the current compose; no send attempted")
         return root
+
+    @staticmethod
+    def outlook_compose_scope(driver, compose_root):
+        """Return the enclosing single-compose region when Outlook places attachment UI outside To+Body."""
+        if compose_root is None:
+            return None
+        try:
+            wider = driver.execute_script("""
+                let el = arguments[0];
+                let fallback = el;
+                while (el && el.tagName !== 'BODY' && el.tagName !== 'HTML') {
+                    if (el !== fallback) {
+                        const role = (el.getAttribute('role') || '').toLowerCase();
+                        const tag = el.tagName;
+                        if (role === 'region' || role === 'dialog' || tag === 'FORM'
+                                || el.querySelector("button[aria-label^='Attach'], button[title^='Attach']")) {
+                            return el;
+                        }
+                    }
+                    el = el.parentElement;
+                }
+                return fallback;
+            """, compose_root)
+            return wider if wider is not None else compose_root
+        except Exception:
+            return compose_root
 
     @staticmethod
     def fill_copy_fields(engine, driver, provider, job):
@@ -198,40 +242,68 @@ class WebMailSafety:
                 raise ValueError(f"Compose {name.upper()} recipients could not be verified exactly")
 
     @staticmethod
-    def attachment_complete(root, filename):
+    def attachment_complete(root, filename, *, presence_only=False):
         if root is None:
             return False
         name = xpath_literal(filename)
         progress = root.find_elements("xpath", ".//*[@role='progressbar' or @aria-busy='true']")
-        if any(e.is_displayed() for e in progress):
+        if not presence_only and any(e.is_displayed() for e in progress):
             return False
         errors = root.find_elements("xpath", ".//*[@role='alert']")
-        if any(e.is_displayed() and re.search(r'fail|error|unable|too large|blocked', e.text, re.I) for e in errors):
+        if not presence_only and any(e.is_displayed() and re.search(r'fail|error|unable|too large|blocked', e.text, re.I) for e in errors):
             return False
         # Exact filename text, including a filename split into stem/extension spans.
         # Equality (not contains) prevents an unrelated ancestor from proving success.
         tokens = root.find_elements("xpath", f".//*[@title={name} or @aria-label={name} "
-                                   f"or normalize-space(.)={name}]")
-        return any(e.is_displayed() for e in tokens)
+                                   f"or @data-file-name={name} or normalize-space(.)={name}]")
+        if any(e.is_displayed() for e in tokens):
+            return True
+        # Outlook Web attachment cards often include file size/action text in aria-label/title.
+        card_tokens = root.find_elements(
+            "xpath",
+            f".//*[not(ancestor-or-self::*[@role='textbox' or @contenteditable='true']) "
+            f"and not(self::input) and not(self::textarea) and not(@role='alert') "
+            f"and (contains(@title, {name}) or contains(@aria-label, {name}) "
+            f"or @data-file-name={name})]",
+        )
+        return any(e.is_displayed() for e in card_tokens)
 
     @classmethod
-    def attach(cls, driver, root, path, timeout=45, cancelled=lambda: False, log=lambda message: None):
+    def attach(cls, driver, root, path, timeout=45, cancelled=lambda: False, log=lambda message: None,
+               input_timeout=0, fallback_inputs=None):
         if root is None or not os.path.isfile(path):
             return False
-        file_inputs = root.find_elements("xpath", ".//input[@type='file']")
-        for control in file_inputs:
-            accept = (control.get_attribute("accept") or "").lower()
-            if "image" in accept and "pdf" not in accept and "doc" not in accept and "*/*" not in accept:
-                continue
-            try:
-                control.send_keys(os.path.abspath(path))
-            except Exception:
-                continue
-            # Upload only once. A timeout is not permission to attach a duplicate.
-            from utils.adaptive_wait import until_ready
-            try:
-                return bool(until_ready(lambda: cls.attachment_complete(root, os.path.basename(path)), timeout,
-                                        cancelled=cancelled, stage='attachment upload', log=log))
-            except TimeoutError:
-                return False
-        return False
+        if cls.attachment_complete(root, os.path.basename(path), presence_only=True):
+            return False
+        from utils.adaptive_wait import until_ready
+
+        def usable_input(controls):
+            for control in controls:
+                accept = (control.get_attribute("accept") or "").lower()
+                if "image" not in accept or any(ext in accept for ext in ("pdf", "doc", "*/*")):
+                    return control
+            return None
+
+        def find_input():
+            control = usable_input(root.find_elements("xpath", ".//input[@type='file']"))
+            if control is not None:
+                return control
+            if callable(fallback_inputs):
+                return usable_input(fallback_inputs())
+            return None
+
+        try:
+            control = until_ready(find_input, input_timeout, cancelled=cancelled,
+                                  stage='attachment input', log=log)
+        except TimeoutError:
+            return False
+        try:
+            control.send_keys(os.path.abspath(path))
+        except Exception:
+            return False  # The browser may have accepted the selected file.
+        # Upload only once. A timeout is not permission to attach a duplicate.
+        try:
+            return bool(until_ready(lambda: cls.attachment_complete(root, os.path.basename(path)), timeout,
+                                    cancelled=cancelled, stage='attachment upload', log=log))
+        except TimeoutError:
+            return False

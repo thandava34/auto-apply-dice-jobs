@@ -32,12 +32,32 @@ class LearningEngine:
         - `applied_at` (DATETIME)
         - `source` (TEXT): Whether it was applied to via 'auto' bot sweep or 'manual' user training.
     """
-    def __init__(self, db_path="data/learning_v3.db"):
+    _STOP_WORDS = frozenset({
+        'a', 'an', 'the', 'and', 'or', 'in', 'for', 'to', 'with',
+        'sr', 'jr', 'senior', 'junior', 'lead', 'principal', 'staff',
+        'remote', 'hybrid', 'contract', 'ii', 'iii', 'iv',
+    })
+
+    @classmethod
+    def _tokenize_title(cls, title: str) -> frozenset:
+        tokens = frozenset(re.split(r'[^a-z0-9]+', str(title or '').lower()))
+        return tokens - cls._STOP_WORDS - frozenset({''})
+
+    def __init__(self, db_path="data/learning_v3.db", *, read_only=False):
         self.db_path = db_path
-        self._ensure_dir()
         self._conn_args = {"check_same_thread": False}
-        self._conn = sqlite3.connect(self.db_path, **self._conn_args)
-        self._init_db()
+        if read_only:
+            from pathlib import Path
+            self._conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro",
+                                         uri=True, **self._conn_args)
+        else:
+            self._ensure_dir()
+            self._conn = sqlite3.connect(self.db_path, **self._conn_args)
+        self._past_titles_cache: dict = {}
+        self._past_title_tokens_cache: dict = {}
+        self._boost_cache: dict = {}
+        if not read_only:
+            self._init_db()
 
     def _ensure_dir(self):
         directory = os.path.dirname(self.db_path)
@@ -123,10 +143,8 @@ class LearningEngine:
                 VALUES (?, ?, ?, ?, ?)
             ''', (profile_id, job_title, job_description, datetime.now().isoformat(), source))
             self._conn.commit()
-            # Invalidate cached title list so next boost call sees the new entry
-            self._cached_past_titles.cache_clear()
-            if hasattr(self, '_boost_cache'):
-                self._boost_cache.clear()
+            # Invalidate only this profile's cached titles and boosts
+            self._invalidate_profile_caches(profile_id)
 
             # Auto-extract technical skills from description and record in learned_skills memory
             if job_description and profile_id:
@@ -192,11 +210,31 @@ class LearningEngine:
             cursor.execute('SELECT job_title, job_description FROM successful_apps')
         return cursor.fetchall()
 
-    @functools.lru_cache(maxsize=512)
+    def _invalidate_profile_caches(self, profile_id=None):
+        """Clear cached past titles, tokens, and boosts for one profile or all."""
+        if profile_id is None:
+            self._past_titles_cache.clear()
+            self._past_title_tokens_cache.clear()
+            self._boost_cache.clear()
+            return
+        self._past_titles_cache.pop(profile_id, None)
+        self._past_title_tokens_cache.pop(profile_id, None)
+        self._boost_cache = {k: v for k, v in self._boost_cache.items() if k[0] != profile_id}
+
     def _cached_past_titles(self, profile_id):
-        """Cached fetch of past job titles for a profile (cache lives for the session)."""
-        rows = self.get_past_successes(profile_id)
-        return tuple(r[0] for r in rows if r[0])
+        """Instance-level cached fetch of past job titles for a profile."""
+        if profile_id not in self._past_titles_cache:
+            rows = self.get_past_successes(profile_id)
+            self._past_titles_cache[profile_id] = tuple(r[0] for r in rows if r[0])
+        return self._past_titles_cache[profile_id]
+
+    def _cached_past_title_tokens(self, profile_id) -> tuple[frozenset, ...]:
+        """Return pre-tokenized non-empty past title token sets for a profile."""
+        if profile_id not in self._past_title_tokens_cache:
+            titles = self._cached_past_titles(profile_id)
+            tokens = tuple(t for t in (self._tokenize_title(title) for title in titles) if t)
+            self._past_title_tokens_cache[profile_id] = tokens
+        return self._past_title_tokens_cache[profile_id]
 
     def get_similarity_boost(self, profile_id, current_job_title: str,
                              max_boost: float = 15.0) -> float:
@@ -204,68 +242,46 @@ class LearningEngine:
         Computes a Jaccard-similarity-weighted learning boost (0.0 – max_boost).
 
         Instead of a flat +5, this method:
-          1. Fetches all past success job titles for this profile.
-          2. Tokenizes each past title and the current job title.
-          3. Computes Jaccard similarity between current title and each past title.
+          1. Fetches all past success job titles for this profile (cached & pre-tokenized).
+          2. Tokenizes the current job title.
+          3. Computes Jaccard similarity against cached past title tokens.
           4. Returns `avg_jaccard * max_boost` (capped), so profiles with many
              closely-related past successes earn a proportionally bigger boost.
-
-        Args:
-            profile_id:        The profile ID to look up in the DB.
-            current_job_title: The job title being evaluated right now.
-            max_boost:         Maximum bonus points (default: 15.0).
-
-        Returns:
-            float: Boost in range [0.0, max_boost].
         """
         if not current_job_title or not profile_id:
             return 0.0
 
-        # Session-level boost cache: avoids re-computing the same title repeatedly
-        _boost_cache = getattr(self, '_boost_cache', None)
-        if _boost_cache is None:
-            self._boost_cache = {}
-            _boost_cache = self._boost_cache
-        cache_key = (profile_id, current_job_title.lower().strip())
-        if cache_key in _boost_cache:
-            return _boost_cache[cache_key]
+        max_boost_val = float(max_boost)
+        cache_key = (profile_id, current_job_title.lower().strip(), max_boost_val)
+        if cache_key in self._boost_cache:
+            return self._boost_cache[cache_key]
 
         past_titles = self._cached_past_titles(profile_id)
         if not past_titles:
-            _boost_cache[cache_key] = 0.0
+            self._boost_cache[cache_key] = 0.0
             return 0.0
 
-        _stop = frozenset({'a', 'an', 'the', 'and', 'or', 'in', 'for', 'to', 'with',
-                           'sr', 'jr', 'senior', 'junior', 'lead', 'principal', 'staff',
-                           'remote', 'hybrid', 'contract', 'ii', 'iii', 'iv'})
-
-        def _tokenize(title: str) -> frozenset:
-            tokens = frozenset(re.split(r'[^a-z0-9]+', title.lower()))
-            return tokens - _stop - frozenset({''})
-
-        current_tokens = _tokenize(current_job_title)
+        current_tokens = self._tokenize_title(current_job_title)
         if not current_tokens:
-            result = round(min(5.0, max_boost), 2)
-            _boost_cache[cache_key] = result
+            result = round(min(5.0, max_boost_val), 2)
+            self._boost_cache[cache_key] = result
             return result
 
+        past_token_sets = self._cached_past_title_tokens(profile_id)
+        if not past_token_sets:
+            self._boost_cache[cache_key] = 0.0
+            return 0.0
+
         similarities = []
-        for past_title in past_titles:
-            past_tokens = _tokenize(past_title)
-            if not past_tokens:
-                continue
+        for past_tokens in past_token_sets:
             intersection = current_tokens & past_tokens
             union        = current_tokens | past_tokens
             jaccard      = len(intersection) / len(union) if union else 0.0
             similarities.append(jaccard)
 
-        if not similarities:
-            _boost_cache[cache_key] = 0.0
-            return 0.0
-
         avg_jaccard = sum(similarities) / len(similarities)
-        boost       = round(min(avg_jaccard * max_boost, max_boost), 2)
-        _boost_cache[cache_key] = boost
+        boost       = round(min(avg_jaccard * max_boost_val, max_boost_val), 2)
+        self._boost_cache[cache_key] = boost
         return boost
 
     def get_stats(self):
@@ -321,9 +337,7 @@ class LearningEngine:
             except Exception as e:
                 print(f"Error clearing tables in reset_memory: {e}")
         self._init_db()
-        if hasattr(self, '_boost_cache'):
-            self._boost_cache.clear()
-        self._cached_past_titles.cache_clear()
+        self._invalidate_profile_caches(None)
         print("AI Memory reset.")
 
     def clear_contacted_emails(self):
@@ -342,9 +356,7 @@ class LearningEngine:
             cursor = self._conn.cursor()
             cursor.execute('DELETE FROM successful_apps WHERE profile_id = ?', (profile_id,))
             self._conn.commit()
-            self._cached_past_titles.cache_clear()
-            if hasattr(self, '_boost_cache'):
-                self._boost_cache = {k: v for k, v in self._boost_cache.items() if k[0] != profile_id}
+            self._invalidate_profile_caches(profile_id)
             print(f"Deleted training data for profile {profile_id}")
         except Exception as e:
             print(f"FAILED to delete training data for profile {profile_id}: {e}")

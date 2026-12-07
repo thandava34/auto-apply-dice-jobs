@@ -5,6 +5,9 @@ from urllib.parse import urlsplit, parse_qs
 
 
 ROLE = re.compile(r'\b(?:engineer|developer|architect|analyst|scientist|administrator|admin|consultant|specialist|manager|designer|tester|lead|director|DBA|SRE)\b', re.I)
+COMMA_CITY_STATE = re.compile(
+    r"\b(?P<city>[A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*)*),\s*[A-Z]{2}\b"
+)
 LABEL = re.compile(r'^\s*(job\s*title|role\s*name|position\s*title|position|role|location|work\s*(?:mode|location)|duration|rate|experience|skills|job\s*description|responsibilities|requirements)\s*[:\-]\s*(.*)$', re.I)
 TITLE_LABELS = {'job title', 'title', 'role name', 'position title', 'position', 'role'}
 LOCATION_LABELS = {'location', 'work location'}
@@ -38,6 +41,19 @@ def _source_body(body):
     return re.split(r'(?im)^\s*(?:To remove this job post send|Pages not loading,|Time Taken:)', str(body or ''), maxsplit=1)[0]
 
 
+def _headline_cities(value):
+    """Yield the location and its offset without absorbing preceding title words."""
+    for match in COMMA_CITY_STATE.finditer(value):
+        city = match['city']
+        roles = list(ROLE.finditer(city))
+        offset = roles[-1].end() if roles else 0
+        tail = city[offset:]
+        if not tail.strip():
+            continue
+        start = match.start() + offset + len(tail) - len(tail.lstrip())
+        yield start, value[start:match.end()]
+
+
 def _strip_noise(value):
     value = compact(value)
     value = re.sub(r'^.*?\bJob Openings? for\s+', '', value, flags=re.I)
@@ -53,7 +69,13 @@ def _strip_noise(value):
     value = re.sub(r'\b\d+\+?\s*(?:years?|yrs?)\s*(?:of\s+)?(?:experience|exp)?\b', '', value, flags=re.I)
     value = re.sub(r'\([^)]*(?:onsite|hybrid|remote|openings|years|interview)[^)]*\)', '', value, flags=re.I)
     value = re.sub(r'\s+(?:local\s+to|only\s+locals|onsite\s+job\s+role|face\s+to\s+face|F2F\s+interview)\b.*$', '', value, flags=re.I)
-    value = re.sub(r'\s+(?:in\s+)?[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*,\s*[A-Z]{2}\b.*$', '', value)
+    # Public Nvoids headlines commonly append "City, ST 12 Months" without a
+    # delimiter. Keep the role even when every word before the comma is Title Case.
+    for start, _ in _headline_cities(value):
+        if ROLE.search(value, 0, start):
+            value = re.sub(r'\s+in$', '', value[:start].rstrip(' ,'), flags=re.I)
+            break
+    value = re.sub(r'\s+(?:for\s+)?\d+(?:\s*[-–]\s*\d+)?\+?\s*(?:months?|mos?\.?)(?:\s+contract)?\s*$', '', value, flags=re.I)
     value = re.sub(r'\s+(?:in\s+)?(?:100%\s*)?(?:remote|hybrid|onsite|on-site)(?:\s+only)?\s*$', '', value, flags=re.I)
     value = re.sub(r'\s+(?:required|needed|ASAP)\s*$', '', value, flags=re.I)
     value = re.sub(r',\s*[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+[A-Z]{2}\s*$', '', value)
@@ -183,7 +205,7 @@ def resolve_job_fields(headline, description='', location='', ai_candidate=None)
         raw_header = next((compact(line) for line in str(description).splitlines()[:8]
                            if re.search(r'\s+at\s+.+,\s*USA\s*$', line, re.I)), '')
         raw = re.sub(r'\s+at\s+.+,\s*USA\s*$', '', raw_header or compact(headline), flags=re.I)
-        city = re.findall(r'\b[A-Z][a-zA-Z.]+(?:\s+[A-Z][a-zA-Z.]+)*,\s*[A-Z]{2}\b', raw)
+        city = [place for _, place in _headline_cities(raw)]
         if not city:
             city = re.findall(r',\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+[A-Z]{2})\b', raw)
         if city:

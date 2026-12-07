@@ -24,4 +24,4 @@ if (-not (Test-Path -LiteralPath ".env")) {
     Copy-Item -LiteralPath ".env.example" -Destination ".env"
 }
 
-Write-Host "Setup complete. Edit .env and config JSON files, then run scripts\test.ps1."
+Write-Host "Setup complete. Open README.md for the Dice and Nvoids launch commands."

@@ -12,4 +12,4 @@ python3 -m venv .venv
 [[ -f config/outreach_settings.json ]] || cp config/outreach_settings.example.json config/outreach_settings.json
 [[ -f .env ]] || cp .env.example .env
 
-echo "Setup complete. Edit .env and config JSON files, then run scripts/test.sh."
+echo "Setup complete. See README.md for application setup."

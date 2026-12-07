@@ -44,18 +44,18 @@ def extract_text_from_file(file_path):
             doc = Document(file_path)
             # Iterate XML text nodes so tables and drawing/text-box content are
             # included; python-docx's ``paragraphs`` collection omits both.
-            chunks = [
-                node.text.strip()
-                for node in doc.element.body.iter()
-                if node.tag.endswith("}t") and node.text and node.text.strip()
-            ]
+            # Keep text runs in the same paragraph together. Joining every run
+            # with a newline split skills such as "Machine Learning" whenever
+            # Word applied bold/italic formatting to just one word.
+            def paragraphs(element):
+                return [
+                    ''.join(t.text or '' for t in node.iter() if t.tag.endswith('}t')).strip()
+                    for node in element.iter() if node.tag.endswith('}p')
+                ]
+            chunks = paragraphs(doc.element.body)
             for section in doc.sections:
                 for part in (section.header, section.footer):
-                    chunks.extend(
-                        node.text.strip()
-                        for node in part._element.iter()
-                        if node.tag.endswith("}t") and node.text and node.text.strip()
-                    )
+                    chunks.extend(paragraphs(part._element))
             return "\n".join(chunks)
             
         elif ext == ".doc":

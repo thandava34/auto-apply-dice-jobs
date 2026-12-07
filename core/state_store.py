@@ -183,6 +183,47 @@ class StateStore:
                 conn.execute("INSERT INTO export_tasks(item_key,record_json) VALUES(?,?) ON CONFLICT(item_key) DO UPDATE SET record_json=excluded.record_json,status='pending',error=''",
                              ('dice::' + job_key, json.dumps(payload, default=str)))
 
+    def dice_action_block(self, job_key: str, *, allow_answered_blocked: bool = False,
+                          allow_upload_hold: bool = False) -> str:
+        """Return a user-facing reason when Dice must not submit this job again.
+
+        SQLite is the action ledger.  Excel files remain useful exports, but a
+        missing/stale workbook row must never make a confirmed or uncertain
+        external action eligible again.  A pre-submit ``blocked`` answer hold
+        may be retried only through the explicit answered-question workflow.
+        """
+        normalized = str(job_key or "").strip().casefold().rstrip("/")
+        if not normalized:
+            return "The job has no stable URL."
+        with self._lock:
+            latest = self._conn.execute(
+                "SELECT outcome, reason, run_id FROM application_attempts "
+                "WHERE lower(rtrim(job_key, '/'))=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (normalized,),
+            ).fetchone()
+            checkpoint = self._conn.execute(
+                "SELECT phase, run_id FROM work_items WHERE bot='dice' "
+                "AND lower(rtrim(item_key, '/'))=? ORDER BY updated DESC, rowid DESC LIMIT 1",
+                (normalized,),
+            ).fetchone()
+
+        outcome = str(latest["outcome"] if latest else "").casefold()
+        phase = str(checkpoint["phase"] if checkpoint else "").casefold()
+        if outcome in {"applied", "already_applied"} or phase == "confirmed":
+            return "A confirmed application already exists."
+        if outcome == "unconfirmed" or phase == "external_action_started":
+            return "Submission may already have occurred; review the Dice site before retrying."
+        if phase == "needs_review":
+            from core.application_outcome import DICE_UPLOAD_HOLD
+            if (allow_upload_hold and outcome == 'needs_review' and latest['run_id'] == checkpoint['run_id']
+                    and (str(latest['reason']).startswith(DICE_UPLOAD_HOLD) or
+                         latest['reason'] == 'Needs Review: selected resume upload was not verified')):
+                return ""
+            if allow_answered_blocked and outcome == "blocked":
+                return ""
+            return "This application is in Needs Review and cannot be repeated automatically."
+        return ""
+
     def put_outreach(self, message_key: str, job_key: str, run_id: str, status: str,
                      record: dict, subject: str = "", resume_path: str = ""):
         now = _utc_now()
@@ -208,7 +249,7 @@ class StateStore:
             row = conn.execute(
                 "SELECT status FROM outbox_reservations WHERE message_key=?", (message_key,)
             ).fetchone()
-            if row and row["status"] in {"reserved", "sent", "draft", "unconfirmed"}:
+            if row and row["status"] in {"reserved", "sent", "draft", "unconfirmed", "needs_review"}:
                 return False
             conn.execute("""
                 INSERT INTO outbox_reservations(message_key,run_id,reserved_date,status,created_at,updated_at)
@@ -229,7 +270,7 @@ class StateStore:
             existing = conn.execute(
                 "SELECT status FROM outbox_reservations WHERE message_key=?", (message_key,)
             ).fetchone()
-            if existing and existing["status"] in {"reserved", "sent", "draft", "unconfirmed"}:
+            if existing and existing["status"] in {"reserved", "sent", "draft", "unconfirmed", "needs_review"}:
                 return "Skipped (Already Queued or Sent)"
 
             conn.execute("""
@@ -264,6 +305,15 @@ class StateStore:
                 (now, today),
             )
         return None
+
+    def outreach_capacity_today(self) -> int:
+        """Return authoritative confirmed/uncertain operations for UTC today."""
+        today = _utc_now()[:10]
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT completed FROM send_capacity WHERE capacity_date=?", (today,)
+            ).fetchone()
+        return int(row["completed"] if row else 0)
 
     def recover_stale_reservations(self, max_age_minutes: int = 120) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)).isoformat(timespec="seconds")
@@ -303,13 +353,24 @@ class StateStore:
             )
             row = conn.execute('SELECT payload_json,run_id FROM outreach_messages WHERE message_key=?', (message_key,)).fetchone()
             if row:
-                phase = 'confirmed' if normalized in {'draft', 'sent'} else ('needs_review' if normalized == 'unconfirmed' else ('cancelled' if normalized == 'skipped' else 'failed'))
+                phase = 'confirmed' if normalized in {'draft', 'sent'} else ('needs_review' if normalized in {'unconfirmed', 'needs_review'} else ('cancelled' if normalized == 'skipped' else 'failed'))
                 if normalized != 'interrupted':
                     conn.execute('UPDATE work_items SET phase=?,updated=CURRENT_TIMESTAMP WHERE bot=? AND item_key=? AND run_id=?', (phase, 'nvoids', message_key, row['run_id']))
                 record = json.loads(row['payload_json'])
                 record['Dedup Hash'] = message_key
-                record['Status'] = status.title() if normalized in {'draft', 'sent'} else ('Unconfirmed: ' + error if normalized == 'unconfirmed' else ('Error: ' + error if normalized == 'failed' else status))
-                record['Email Sent?'] = {'draft': 'Drafted', 'sent': 'Yes', 'unconfirmed': 'Review'}.get(normalized, 'No')
+                if normalized in {'draft', 'sent'}:
+                    record['Status'] = normalized.title()
+                elif normalized in {'unconfirmed', 'needs_review'}:
+                    detail = str(error or '').strip()
+                    record['Status'] = 'Needs Review' + (': ' + detail if detail else '')
+                elif normalized == 'failed':
+                    record['Status'] = 'Error' + (': ' + str(error).strip() if error else '')
+                else:
+                    record['Status'] = status
+                record['Email Sent?'] = {
+                    'draft': 'Drafted', 'sent': 'Yes',
+                    'unconfirmed': 'Review', 'needs_review': 'Review',
+                }.get(normalized, 'No')
                 conn.execute("INSERT INTO export_tasks(item_key,record_json) VALUES(?,?) ON CONFLICT(item_key) DO UPDATE SET record_json=excluded.record_json,status='pending',error=''", (message_key, json.dumps(record)))
             conn.execute(
                 "UPDATE outbox_reservations SET status=?, updated_at=? WHERE message_key=?",

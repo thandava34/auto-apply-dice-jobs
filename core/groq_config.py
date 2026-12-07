@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from utils.config_manager import ConfigManager
+from core.credential_store import unprotect_secret
 
 
 def get_groq_key(config_dir=None, legacy=True):
@@ -12,10 +13,10 @@ def get_groq_key(config_dir=None, legacy=True):
         data = json.loads((directory / 'settings.json').read_text(encoding='utf-8'))
         for entry in data.get('api_keys_list', []):
             if isinstance(entry, dict) and str(entry.get('provider', '')).lower() == 'groq':
-                key = str(entry.get('key', '')).strip()
+                key = unprotect_secret(str(entry.get('key', '')).strip())
                 if key:
                     return key
-        key = str(data.get('groq_api_key', '')).strip()
+        key = unprotect_secret(str(data.get('groq_api_key', '')).strip())
         if key:
             return key
     except (OSError, ValueError, TypeError):
@@ -26,7 +27,7 @@ def get_groq_key(config_dir=None, legacy=True):
     if legacy:
         try:
             data = json.loads((directory / 'outreach_settings.json').read_text(encoding='utf-8'))
-            return str(data.get('groq_api_key', '')).strip()
+            return unprotect_secret(str(data.get('groq_api_key', '')).strip())
         except (OSError, ValueError, TypeError):
             pass
     return ''

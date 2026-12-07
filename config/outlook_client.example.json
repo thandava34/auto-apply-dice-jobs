@@ -1,0 +1,7 @@
+{
+  "client_id": "YOUR_APPLICATION_CLIENT_ID",
+  "tenant_id": "consumers",
+  "authority": "https://login.microsoftonline.com/consumers",
+  "redirect_uri": "http://localhost",
+  "scopes": ["User.Read", "Mail.ReadWrite", "Mail.Send"]
+}

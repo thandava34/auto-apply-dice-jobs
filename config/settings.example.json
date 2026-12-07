@@ -1,4 +1,5 @@
 {
+  "theme_mode": "system",
   "search_queries": [
     "Data Engineer",
     "Machine Learning Engineer"
@@ -37,6 +38,8 @@
   "profile_name_boost_mode": "high",
   "semantic_enabled": true,
   "minimum_ats_fit": 25,
+  "gen_score_cap": 12,
+  "unique_score_cap": 30,
   "filter_employment_type": "ALL",
   "filter_posted_date": "THREE",
   "filter_work_setting": "ALL",
@@ -48,6 +51,18 @@
   "auto_answer_questions": false,
   "allow_ai_generated_application_answers": false,
   "application_answers": {},
+  "resume_selection_mode": "combined",
+  "ats_bank_minimum": 60,
+  "ats_bank_coverage": 80,
+  "ats_readability_minimum": 55,
+  "ats_confidence_minimum": 60,
+  "hybrid_legacy_weight": 20,
+  "ats_bank_margin": 3,
+  "ats_auto_mode": true,
+  "ats_revised_parser": true,
+  "ats_engine_version": 2,
+  "apply_best_available_resume": true,
+  "fallback_to_legacy_keywords": true,
   "auto_attach_missed_kws": false,
   "api_keys_list": []
 }

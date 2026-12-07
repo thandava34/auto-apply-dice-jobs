@@ -6,6 +6,7 @@ import copy
 import tempfile
 import threading
 from pathlib import Path
+from core.credential_store import protect_secret, transform_config_secrets, unprotect_secret
 
 _SINGLETON: "ConfigManager | None" = None
 _CONFIG_LOCK = threading.RLock()
@@ -26,7 +27,23 @@ _DEFAULT_CONFIG = {
     "allow_ai_generated_application_answers": False,
     "application_answers": {},
     "minimum_ats_fit": 25.0,
+    "gen_score_cap": 12.0,
+    "unique_score_cap": 30.0,
+    "resume_selection_mode": "combined",
+    "ats_bank_minimum": 60.0,
+    "ats_bank_coverage": 80.0,
+    "ats_readability_minimum": 55.0,
+    "ats_confidence_minimum": 60.0,
+    "hybrid_legacy_weight": 20.0,
+    "ats_bank_margin": 3.0,
+    "ats_auto_mode": True,
+    "ats_revised_parser": True,
+    "ats_engine_version": 2,
+    "semantic_enabled": True,
+    "apply_best_available_resume": True,
+    "fallback_to_legacy_keywords": True,
     "auto_attach_missed_kws": False,
+    "theme_mode": "system",
 }
 
 def get_config() -> "ConfigManager":
@@ -78,9 +95,13 @@ class ConfigManager:
                 # Migrate old bool key if present
                 old_val = data.pop('profile_name_boost', None)
                 data['profile_name_boost_mode'] = 'off' if old_val is False else 'high'
+            if 'ats_engine_version' not in data and float(data.get('hybrid_legacy_weight', 85) or 85) == 85.0:
+                data['hybrid_legacy_weight'] = 20.0
             for key, value in _DEFAULT_CONFIG.items():
                 data.setdefault(key, copy.deepcopy(value))
-            return self._validate(data)
+            return self._validate(transform_config_secrets(data, unprotect_secret))
+        except OSError:
+            raise
         except Exception as e:
             print(f"Error loading config: {e}")
             return copy.deepcopy(_DEFAULT_CONFIG)
@@ -93,10 +114,25 @@ class ConfigManager:
                 validated[key] = copy.deepcopy(_DEFAULT_CONFIG[key])
         if not isinstance(validated.get("application_answers"), dict):
             validated["application_answers"] = {}
+        if validated.get('resume_selection_mode') not in {'ats', 'existing', 'combined'}:
+            validated['resume_selection_mode'] = 'combined'
+        if str(validated.get('theme_mode', 'system')).lower() not in {'system', 'dark', 'light'}:
+            validated['theme_mode'] = 'system'
+        import math
+        for key, default in [('ats_bank_minimum', 60), ('ats_bank_coverage', 80),
+                             ('ats_readability_minimum', 55), ('ats_confidence_minimum', 60),
+                             ('hybrid_legacy_weight', 20),
+                             ('ats_bank_margin', 3)]:
+            try:
+                value = float(validated.get(key, default))
+                validated[key] = value if math.isfinite(value) and 0 <= value <= 100 else default
+            except (TypeError, ValueError):
+                validated[key] = default
         for key in (
             "headless_mode", "save_logs", "auto_answer_questions", "review_before_submit",
             "question_matching_enabled", "question_groq_ambiguity",
             "allow_ai_generated_application_answers", "auto_attach_missed_kws",
+            "apply_best_available_resume",
         ):
             if not isinstance(validated.get(key), bool):
                 validated[key] = bool(_DEFAULT_CONFIG[key])
@@ -108,11 +144,18 @@ class ConfigManager:
             validated["minimum_ats_fit"] = min(100.0, max(0.0, float(validated.get("minimum_ats_fit", 25))))
         except (TypeError, ValueError):
             validated["minimum_ats_fit"] = 25.0
+        for cap_key, cap_default in (("gen_score_cap", 12.0), ("unique_score_cap", 30.0)):
+            try:
+                cap_val = float(validated.get(cap_key, cap_default))
+                validated[cap_key] = cap_val if math.isfinite(cap_val) and 0.0 <= cap_val <= 200.0 else cap_default
+            except (TypeError, ValueError):
+                validated[cap_key] = cap_default
         mode = str(validated.get("profile_name_boost_mode", "high")).lower()
         validated["profile_name_boost_mode"] = mode if mode in {"off", "low", "high", "exact"} else "high"
         return validated
 
     def _atomic_write(self, data: dict):
+        data = transform_config_secrets(data, protect_secret)
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(

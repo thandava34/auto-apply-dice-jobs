@@ -28,7 +28,8 @@ _W2_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 _FULL_TIME_RE = re.compile(
-    r"\b(?:full[-\s]?time|direct[-\s]?hire|permanent)\b", re.IGNORECASE
+    r"\b(?:full[-\s]?time|direct[-\s]?hire|direct[-\s]?placement|permanent|perm|fte|right[-\s]?to[-\s]?hire|w[-\s]?2[-\s]?direct)\b",
+    re.IGNORECASE,
 )
 
 

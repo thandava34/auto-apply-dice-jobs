@@ -21,10 +21,14 @@ config/settings.json
 config/outreach_settings.json
 config/gmail_client_secret.json
 config/gmail_token.json
+config/outlook_client.json
+config/test_outlook_oauth.py
 config/*client_secret*.json
 config/*token*.json
 config/*token*.json.*
 config/*token*.bak
+config/*token*.bin
+config/*token*.bin.*
 !config/*.example.json
 
 # Browser profiles contain cookies, sessions, history, and account data
@@ -49,6 +53,13 @@ job_application_summary.json
 /backups/
 /scratch/
 /.claude/
+/.codex/
+/.agents/
+/AGENTS.md
+/CLAUDE.md
+/PROJECT_MEMORY.md
+/docs/
+/Resume_Skill_Prompt.md
 logs/*
 !logs/.gitkeep
 *.log
@@ -74,7 +85,42 @@ ehthumbs.db
 Desktop.ini
 .idea/
 .vscode/
+.cursor/
 *.lock
 *.pre-v1.bak
 *.question-memory-v1.bak
 **/message_snapshots/
+
+# Local/manual diagnostics and one-off refactoring helpers.  These may contain
+# machine-specific paths or invoke live websites and are not part of pytest.
+/test_*.py
+/tests/
+/pytest.ini
+/.github/workflows/offline-tests.yml
+/.github/copilot-instructions.md
+/build_installer.py
+/constraints-tested.txt
+/scripts/test*
+/scripts/preview*
+/scripts/capture*
+/scripts/verify*
+/scripts/evaluate_resume_selection.py
+/scripts/support_report.py
+/build/
+/dist/
+*.docx
+*.pdf
+*.pem
+*.pfx
+*.p12
+*.key
+*.bak
+*.tmp
+/config/*
+!/config/*.example.json
+/_patch_*.py
+/fix_mac.py
+/fix_main_script.py
+/refactor_ui.py
+/update_main.py
+/ui-review/

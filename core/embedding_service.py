@@ -47,7 +47,7 @@ def _embed(text, name):
         finally:
             if temporary and os.path.exists(temporary):
                 os.unlink(temporary)
-    if len(_memory) >= 512:
+    if len(_memory) >= 1024:
         _memory.pop(next(iter(_memory)))
     _memory[key] = vector
     return vector

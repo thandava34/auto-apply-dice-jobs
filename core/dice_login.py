@@ -16,7 +16,7 @@ from selenium.webdriver.common.by import By
 from utils.timing import smart_sleep as _smart_sleep
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from dotenv import load_dotenv, set_key, find_dotenv
+from dotenv import load_dotenv, set_key, unset_key, find_dotenv
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
@@ -33,8 +33,11 @@ def _login_control(driver, wait, locator):
 
 def update_dice_credentials(username, password, update_env=True):
     """
-    Persistently stores the successfully verified Dice credentials in the `.env` file
-    to bypass needing to re-enter them on subsequent executions.
+    Store verified Dice credentials in the OS vault when available.
+
+    The process environment is updated for the current session. A legacy .env
+    password is removed only after a successful secure write; no new plaintext
+    password is created when secure storage is unavailable.
 
     Parameters:
         username (str): Dice account email/username
@@ -42,14 +45,16 @@ def update_dice_credentials(username, password, update_env=True):
         update_env (bool): Whether to update the .env file or not
 
     Returns:
-        bool: True if credentials were updated successfully
+        str: ``secure`` when persisted, otherwise ``session``
     """
     if not username or not password:
         print("Invalid credentials provided. Both username and password are required.")
         return False
     
     try:
-        if update_env:
+        from core.credential_store import save_dice_credentials
+        stored_securely = bool(update_env and save_dice_credentials(username, password))
+        if update_env and stored_securely:
             # Find or create .env file
             dotenv_path = find_dotenv()
             if not dotenv_path:
@@ -60,16 +65,21 @@ def update_dice_credentials(username, password, update_env=True):
             # Load existing .env file
             load_dotenv(dotenv_path)
             
-            # Update credentials in .env file
+            # The account name is not secret and remains useful for fallback.
             set_key(dotenv_path, "DICE_USERNAME", username)
-            set_key(dotenv_path, "DICE_PASSWORD", password)
-            print("Dice credentials updated in .env file.")
+            # Migrate a legacy plaintext password only after the OS vault
+            # accepted the replacement.
+            unset_key(dotenv_path, "DICE_PASSWORD")
+            vault_label = "macOS Keychain" if sys.platform == "darwin" else "Windows Credential Manager"
+            print(f"Dice credentials saved in {vault_label}.")
+        elif update_env:
+            print("Secure credential storage unavailable; credentials are available for this session only.")
         
         # Set the environment variables for current session
         os.environ["DICE_USERNAME"] = username
         os.environ["DICE_PASSWORD"] = password
         
-        return True
+        return "secure" if stored_securely else "session"
     except Exception as e:
         print(f"Error updating credentials: {e}")
         return False
@@ -225,9 +235,13 @@ def login_to_dice(driver, credentials_from_params=None):
         load_dotenv()
         username = os.getenv("DICE_USERNAME")
         password = os.getenv("DICE_PASSWORD")
+        from core.credential_store import load_dice_credentials
+        secure_username, secure_password = load_dice_credentials()
+        if secure_password:
+            username, password = secure_username or username, secure_password
     
     if not username or not password:
-        raise Exception("Dice credentials not found. Please set DICE_USERNAME and DICE_PASSWORD in .env file or provide them as parameters.")
+        raise Exception("Dice credentials not found. Save them in Dice Settings or provide them for this session.")
     
     # Navigate to login page
     print("Navigating to Dice login page...")

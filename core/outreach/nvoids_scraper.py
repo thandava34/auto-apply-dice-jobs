@@ -21,7 +21,9 @@ import random
 import traceback
 import platform
 import subprocess
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from selenium import webdriver
 from selenium.webdriver.common.by import By
@@ -114,67 +116,106 @@ def _save_query_stats(stats: dict):
         pass
 
 
+class _ScraperStopped(InterruptedError):
+    """Raised internally when cooperative stop is requested mid-scrape."""
+
+
+def _sleep_interruptible(seconds: float, stop_check=None) -> bool:
+    """Sleep up to ``seconds`` in short slices; return False if stop_check fires."""
+    total = max(0.0, float(seconds or 0.0))
+    if total <= 0.0:
+        return not (stop_check and stop_check())
+    deadline = time.monotonic() + total
+    while True:
+        if stop_check and stop_check():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return True
+        time.sleep(min(0.1, remaining))
+
+
 # ── Human-behaviour helpers ──────────────────────────────────────────────────
 
-def _human_pause(low: float = 0.3, high: float = 0.8):
+def _human_pause(low: float = 0.3, high: float = 0.8, stop_check=None):
     """Sleep for a random interval to mimic human reaction time."""
-    time.sleep(random.uniform(low, high))
+    if not _sleep_interruptible(random.uniform(low, high), stop_check):
+        raise _ScraperStopped('Stopped by user')
 
 
-def _human_type(element, text: str):
+def _human_type(element, text: str, stop_check=None):
     """
     Type with human rhythm: initial hesitation, burst typing, slower keys
     after word boundaries, and occasional mid-word pauses. A flat per-char
     delay distribution is itself a bot signature.
     """
-    time.sleep(random.uniform(0.3, 0.9))             # "thinking" pause before first key
+    if not _sleep_interruptible(random.uniform(0.3, 0.9), stop_check):  # "thinking" pause before first key
+        raise _ScraperStopped('Stopped by user')
     for char in text:
+        if stop_check and stop_check():
+            raise _ScraperStopped('Stopped by user')
         element.send_keys(char)
         if char == ' ':
-            time.sleep(random.uniform(0.08, 0.25))   # slower after word boundaries
+            delay = random.uniform(0.08, 0.25)   # slower after word boundaries
         elif random.random() < 0.06:
-            time.sleep(random.uniform(0.25, 0.7))    # occasional mid-word hesitation
+            delay = random.uniform(0.25, 0.7)    # occasional mid-word hesitation
         else:
-            time.sleep(random.uniform(0.03, 0.12))   # normal burst typing
+            delay = random.uniform(0.03, 0.12)   # normal burst typing
+        if not _sleep_interruptible(delay, stop_check):
+            raise _ScraperStopped('Stopped by user')
 
 
-def _scroll_to(driver, element):
+def _scroll_to(driver, element, stop_check=None):
     """Scroll the element into the centre of the viewport before clicking."""
+    if stop_check and stop_check():
+        raise _ScraperStopped('Stopped by user')
     driver.execute_script(
         "arguments[0].scrollIntoView({block: 'center', inline: 'center'});",
         element
     )
-    time.sleep(random.uniform(0.3, 0.7))
+    if not _sleep_interruptible(random.uniform(0.3, 0.7), stop_check):
+        raise _ScraperStopped('Stopped by user')
 
 
-def _human_read_scroll(driver):
+def _human_read_scroll(driver, stop_check=None):
     """Scroll down the page in randomized steps like a person reading, then jump back up."""
     try:
+        if stop_check and stop_check():
+            raise _ScraperStopped('Stopped by user')
         total = driver.execute_script("return document.body.scrollHeight") or 0
         if total <= 900:
             return
         pos = 0
         while pos < total - 600 and random.random() > 0.05:
+            if stop_check and stop_check():
+                raise _ScraperStopped('Stopped by user')
             step = random.randint(250, 700)
             pos += step
             driver.execute_script(f"window.scrollTo(0, {pos});")
-            time.sleep(random.uniform(0.25, 0.9))
+            if not _sleep_interruptible(random.uniform(0.25, 0.9), stop_check):
+                raise _ScraperStopped('Stopped by user')
             if random.random() < 0.12:                 # occasional re-read scroll-up
                 pos = max(0, pos - random.randint(100, 300))
                 driver.execute_script(f"window.scrollTo(0, {pos});")
-                time.sleep(random.uniform(0.2, 0.5))
+                if not _sleep_interruptible(random.uniform(0.2, 0.5), stop_check):
+                    raise _ScraperStopped('Stopped by user')
         driver.execute_script("window.scrollTo(0, 0);")
-        time.sleep(random.uniform(0.2, 0.5))
+        if not _sleep_interruptible(random.uniform(0.2, 0.5), stop_check):
+            raise _ScraperStopped('Stopped by user')
+    except _ScraperStopped:
+        raise
     except Exception:
         pass
 
 
-def _stealth_click(driver, element):
+def _stealth_click(driver, element, stop_check=None):
     """
     Move the mouse to the element first, then click.
     This triggers real mouseover/mousemove events that bots usually skip.
     """
-    _scroll_to(driver, element)
+    _scroll_to(driver, element, stop_check=stop_check)
+    if stop_check and stop_check():
+        raise _ScraperStopped('Stopped by user')
     ActionChains(driver).move_to_element(element).pause(
         random.uniform(0.2, 0.5)
     ).click().perform()
@@ -500,6 +541,22 @@ def _title_matches_query(title: str, query: str) -> bool:
     return True
 
 
+def _is_nvoids_job_detail_url(url: str) -> bool:
+    """Return whether a result URL uses a known Nvoids detail-page route.
+
+    Nvoids currently serves ``j_details.jsp``; older links used
+    ``job_details.jsp``. Keep both routes accepted for compatibility.
+    """
+    try:
+        path = urlsplit(str(url or "").strip()).path.lower().rstrip("/")
+    except (TypeError, ValueError):
+        return False
+    return path.endswith(("/j_details.jsp", "/job_details.jsp"))
+
+
+_JOB_DETAIL_LINK_CSS = "a[href*='j_details.jsp'], a[href*='job_details.jsp']"
+
+
 def _skill_matches(skill: str, text_lower: str) -> bool:
     """
     Advanced skill matching with plural tolerance, flexible spacing/hyphens,
@@ -631,14 +688,20 @@ class NvoidsScraper(BaseScraper):
         self.pause_flag   = False
         self.skip_flag    = False   # ← set True to skip the current job and move to the next
 
-        # Groq AI extractor — lazily used as fallback when regex returns empty
+        # AI extractor (Groq / Gemini) — lazily used as fallback when regex returns empty
         from core.groq_config import get_groq_key
+        from core.llm_client import collect_api_keys, provider_for_key
         groq_key = get_groq_key() or groq_api_key or ""
-        self._ai = AIExtractor(groq_key, log_callback=self.log) if groq_key else None
+        ai_keys = []
+        for k in ([groq_key] + collect_api_keys(config_dir=Path(__file__).resolve().parents[2] / 'config')):
+            if k and k not in ai_keys:
+                ai_keys.append(k)
+        self._ai = AIExtractor(ai_keys, log_callback=self.log) if ai_keys else None
         if self._ai:
-            self.log("[Nvoids] ✅ Groq AI extractor enabled (fallback for location/keywords).")
+            providers = "/".join(dict.fromkeys(provider_for_key(k) for k in ai_keys))
+            self.log(f"[Nvoids] ✅ {providers} AI extractor enabled (fallback for location/keywords).")
         else:
-            self.log("[Nvoids] ℹ️  No Groq API key — using regex-only extraction.")
+            self.log("[Nvoids] ℹ️  No Groq/Gemini API key — using regex-only extraction.")
 
         # -- RAG Skill Ranker -- ranks YOUR skills by relevance to each JD --
         # Falls back silently if sentence-transformers is not installed.
@@ -695,9 +758,39 @@ class NvoidsScraper(BaseScraper):
                 return " ".join(sorted(word_set))
         return ""
 
+    def _should_stop(self) -> bool:
+        if getattr(getattr(self, 'pipeline', None), 'stop_flag', False):
+            self.stop_flag = True
+        return bool(getattr(self, 'stop_flag', False))
+
+    def _raise_if_stopped(self) -> None:
+        if self._should_stop():
+            raise _ScraperStopped('Stopped by user')
+
+    def _sleep(self, seconds: float) -> None:
+        if not _sleep_interruptible(seconds, self._should_stop):
+            raise _ScraperStopped('Stopped by user')
+
+    def _wait_for_condition(self, timeout: float, condition, poll_frequency: float = 0.2):
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            self._raise_if_stopped()
+            try:
+                value = condition(self.driver)
+                if value:
+                    return value
+            except _ScraperStopped:
+                raise
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutException('Timed out waiting for page element')
+            self._sleep(min(poll_frequency, max(0.05, deadline - time.monotonic())))
+
     def _check_pause(self):
-        while self.pause_flag and not self.stop_flag:
-            time.sleep(1)
+        while getattr(self, 'pause_flag', False) and not self._should_stop():
+            time.sleep(0.15)
+        self._should_stop()
 
     def _is_driver_alive(self) -> bool:
         """Return False if the ChromeDriver process has died."""
@@ -709,12 +802,14 @@ class NvoidsScraper(BaseScraper):
 
     def _restart_driver(self):
         """Quit the dead driver (best-effort) and launch a fresh one."""
+        self._raise_if_stopped()
         self.log("[Nvoids] ⚠ Driver connection lost. Restarting browser...")
         try:
             self.driver.quit()
         except Exception:
             pass
-        time.sleep(3)
+        self._sleep(3)
+        self._raise_if_stopped()
         try:
             self.driver = self._build_driver()
             self.log("[Nvoids] ✅ Browser restarted successfully.")
@@ -831,41 +926,43 @@ class NvoidsScraper(BaseScraper):
             max_loops = 999999 if self.continuous_loop else 1
             
             for loop_idx in range(max_loops):
-                if self.stop_flag:
+                if self._should_stop():
                     break
-                    
+
                 if loop_idx > 0:
                     self.log(f"[Nvoids] Cycle {loop_idx} complete. Waiting {self.rest_time_mins} minutes before refreshing...")
-                    
+
                     # Close browser to bypass Cloudflare Turnstile correctly for the next run
                     if self.driver:
                         try:
                             self.driver.quit()
-                        except:
+                        except Exception:
                             pass
                         self.driver = None
 
                     sleep_seconds = self.rest_time_mins * 60
-                    for _ in range(sleep_seconds): 
-                        if self.stop_flag: break
+                    for _ in range(sleep_seconds):
+                        if self._should_stop():
+                            break
                         self._check_pause()
-                        time.sleep(1)
-                        
+                        self._sleep(1)
+
                     # Rebuild driver for the new cycle
-                    if not self.stop_flag:
+                    if not self._should_stop():
                         self.driver = self._build_driver()
-                        
+
                 self._check_pause()
-                if self.stop_flag:
+                if self._should_stop():
                     break
 
                 # ── Per-cycle send budget reset (spreads daily cap across cycles) ──
                 if hasattr(self.pipeline, "start_new_cycle"):
-                    while self.pipeline.email_queue.unfinished_tasks and not self.stop_flag:
+                    while self.pipeline.email_queue.unfinished_tasks and not self._should_stop():
+                        self._check_pause()
                         if not self.pipeline.email_thread.is_alive():
                             raise RuntimeError('Email worker stopped with pending work. Inspect the log before starting another cycle.')
-                        time.sleep(0.5)
-                    if self.stop_flag:
+                        self._sleep(0.15)
+                    if self._should_stop():
                         break
                     self.pipeline.start_new_cycle()
 
@@ -897,43 +994,56 @@ class NvoidsScraper(BaseScraper):
 
                 for query, q_limit in loop_queries:
                     self._check_pause()
-                    if self.stop_flag:
+                    if self._should_stop():
                         self.log("[Nvoids] 🛑 Scraper stopped by user.")
                         break
                     # ── Auto-recover from a dead driver before each query ──
                     if not self._is_driver_alive():
                         try:
                             self._restart_driver()
+                        except _ScraperStopped:
+                            self.log("[Nvoids] 🛑 Scraper stopped by user.")
+                            break
                         except Exception:
                             self.log("[Nvoids] ❌ Cannot recover browser. Stopping.")
                             self.stop_flag = True
                             break
                     # Process up to q_limit for THIS query
                     self._scrape_query(query, q_limit, session_seen)
+                    if self._should_stop():
+                        self.log("[Nvoids] 🛑 Scraper stopped by user.")
+                        break
 
                 total_processed_all_loops = self.total_pipeline
 
-            s = self._summary
-            _cd_hrs = self.email_recontact_days * 24
-            self.log(
-                f"[Nvoids] ✅ Run Complete ─ "
-                f"Scraped: {self.total_scraped} | "
-                f"Emailed/Drafted: {s['emailed']} | "
-                f"Pending: {s['pending']} | "
-                f"Dedup (URL): {s['dedup']} | "
-                f"Dedup (Content): {s['content_dup']} | "
-                f"Vendor Cooldown ({_cd_hrs:g}h): {s['cooldown']} | "
-                f"Session dup: {s['session_dup']} | "
-                f"No email: {s['no_email']} | "
-                f"Skill skip: {s['skill_skip']} | "
-                f"Daily cap: {s['cap']} | "
-                f"Too old: {s['old']} | "
-                f"Dead listings: {s['dead']} | "
-                f"🚫 Domain-blocked: {s['domain_skip']}"
-            )
+            if not self._should_stop():
+                s = self._summary
+                _cd_hrs = self.email_recontact_days * 24
+                self.log(
+                    f"[Nvoids] ✅ Run Complete ─ "
+                    f"Scraped: {self.total_scraped} | "
+                    f"Emailed/Drafted: {s['emailed']} | "
+                    f"Pending: {s['pending']} | "
+                    f"Dedup (URL): {s['dedup']} | "
+                    f"Dedup (Content): {s['content_dup']} | "
+                    f"Vendor Cooldown ({_cd_hrs:g}h): {s['cooldown']} | "
+                    f"Session dup: {s['session_dup']} | "
+                    f"No email: {s['no_email']} | "
+                    f"Skill skip: {s['skill_skip']} | "
+                    f"Daily cap: {s['cap']} | "
+                    f"Too old: {s['old']} | "
+                    f"Dead listings: {s['dead']} | "
+                    f"🚫 Domain-blocked: {s['domain_skip']}"
+                )
+
+        except _ScraperStopped:
+            self.log("[Nvoids] 🛑 Scraper stopped by user.")
 
         except Exception as e:
-            self.log(f"[Nvoids] CRITICAL ERROR: {e}\n{traceback.format_exc()}")
+            if not self._should_stop():
+                self.log(f"[Nvoids] CRITICAL ERROR: {e}\n{traceback.format_exc()}")
+            else:
+                self.log("[Nvoids] 🛑 Scraper stopped by user.")
 
         finally:
             if self.driver:
@@ -980,8 +1090,10 @@ class NvoidsScraper(BaseScraper):
         processed = 0
 
         try:
+            self._raise_if_stopped()
             # ── Load home page ────────────────────────────────────────
             self._safe_get("https://jobs.nvoids.com/index.jsp")
+            self._raise_if_stopped()
 
             # Wait for search box, handling Cloudflare if it appears
             try:
@@ -989,39 +1101,47 @@ class NvoidsScraper(BaseScraper):
                 # mode since Turnstile takes more time without GPU/display rendering)
                 cf_wait = 5 if self.headless else 3
                 for _ in range(15):
+                    self._raise_if_stopped()
                     title = self.driver.title or ""
                     source = self.driver.page_source or ""
                     if "just a moment" in title.lower() or "cloudflare" in source.lower():
                         self.log("[Nvoids] Cloudflare protection active. Waiting for auto-bypass...")
-                        time.sleep(cf_wait)
+                        self._sleep(cf_wait)
                     else:
                         break
 
-                search_box = WebDriverWait(self.driver, 15).until(
-                    EC.element_to_be_clickable((By.ID, "search_id"))
+                search_box = self._wait_for_condition(
+                    15,
+                    EC.element_to_be_clickable((By.ID, "search_id")),
                 )
+            except _ScraperStopped:
+                raise
             except TimeoutException:
                 self.log(f"[Nvoids] Search box not found for '{query}'. Site may be blocking.")
                 return 0
 
             # ── Human-like: scroll to box, pause, clear, type slowly ──
-            _scroll_to(self.driver, search_box)
-            _human_pause(0.5, 1.2)
+            _scroll_to(self.driver, search_box, stop_check=self._should_stop)
+            _human_pause(0.5, 1.2, stop_check=self._should_stop)
             search_box.clear()
-            _human_pause(0.2, 0.5)
-            _human_type(search_box, query)
+            _human_pause(0.2, 0.5, stop_check=self._should_stop)
+            _human_type(search_box, query, stop_check=self._should_stop)
 
             # ── Wait a moment before clicking submit ──────────────────
-            _human_pause(0.3, 0.8)
+            _human_pause(0.3, 0.8, stop_check=self._should_stop)
 
             try:
-                submit_btn = WebDriverWait(self.driver, 8).until(
-                    EC.element_to_be_clickable((By.ID, "submit_id"))
+                submit_btn = self._wait_for_condition(
+                    8,
+                    EC.element_to_be_clickable((By.ID, "submit_id")),
                 )
-                _stealth_click(self.driver, submit_btn)
+                _stealth_click(self.driver, submit_btn, stop_check=self._should_stop)
+            except _ScraperStopped:
+                raise
             except (TimeoutException, NoSuchElementException):
                 # Fallback: press Enter on the search box
                 from selenium.webdriver.common.keys import Keys
+                self._raise_if_stopped()
                 search_box.send_keys(Keys.RETURN)
 
             # ── After clicking submit: WAIT for the results page to fully load.
@@ -1031,11 +1151,14 @@ class NvoidsScraper(BaseScraper):
             self._wait_for_page_ready(min_wait=2, max_wait=4)
 
             try:
-                WebDriverWait(self.driver, 20).until(
+                self._wait_for_condition(
+                    20,
                     EC.presence_of_element_located(
-                        (By.XPATH, "//a[contains(@href, 'job_details')]")
-                    )
+                        (By.CSS_SELECTOR, _JOB_DETAIL_LINK_CSS)
+                    ),
                 )
+            except _ScraperStopped:
+                raise
             except TimeoutException:
                 self.log(f"[Nvoids] No results found for '{query}'.")
                 return 0
@@ -1044,7 +1167,8 @@ class NvoidsScraper(BaseScraper):
             # (the row text often contains the post date, used for pre-sorting)
             try:
                 js_links = self.driver.execute_script("""
-                    return Array.from(document.querySelectorAll("a[href*='job_details']"))
+                    return Array.from(document.querySelectorAll(
+                        "a[href*='j_details.jsp'], a[href*='job_details.jsp']"))
                         .map(a => {
                             // Walk up to find a table row or container that holds the post date
                             let rowText = "";
@@ -1070,7 +1194,7 @@ class NvoidsScraper(BaseScraper):
                 try:
                     title = item.get("text", "").strip()
                     url = item.get("href", "").strip()
-                    if title and url and _title_matches_query(title, query):
+                    if title and _is_nvoids_job_detail_url(url) and _title_matches_query(title, query):
                         row_text = item.get("row", "")
                         post_dt = _extract_post_date(row_text) if row_text else None
                         job_links.append((title, url, post_dt))
@@ -1100,7 +1224,7 @@ class NvoidsScraper(BaseScraper):
             too_old_streak = 0
             for title, url, _listing_date in job_links:
                 self._check_pause()
-                if self.stop_flag: break
+                if self._should_stop(): break
                 self.skip_flag = False   # reset before each new job
                 if processed >= max_jobs:
                     break
@@ -1109,9 +1233,9 @@ class NvoidsScraper(BaseScraper):
                 seen_urls.add(url)
 
                 # Human pause between jobs — critical for bot-detection bypass
-                _human_pause(0.5, 1.2)
+                _human_pause(0.5, 1.2, stop_check=self._should_stop)
                 if random.random() < 0.07:   # ~1 in 14 jobs: human got distracted
-                    time.sleep(random.uniform(4, 15))
+                    self._sleep(random.uniform(4, 15))
 
                 result = self._process_job_page(title, url, session_seen, query)
                 if result == "Skipped (Too Old)":
@@ -1158,6 +1282,9 @@ class NvoidsScraper(BaseScraper):
                     if self.stats_callback:
                         self.stats_callback(self.total_scraped, self.total_pipeline, max(0, self.limit - processed))
 
+        except _ScraperStopped:
+            raise
+
         except Exception as e:
             self.log(f"[Nvoids] Error in query '{query}': {e}\n{traceback.format_exc()}")
 
@@ -1180,9 +1307,11 @@ class NvoidsScraper(BaseScraper):
         if self._dedup_db and self._dedup_db.is_dead_url(url):
             return "Skipped (Dead Listing)"
 
+        self._raise_if_stopped()
         self.log(f"[Nvoids] Opening: {title}")
         try:
             self._safe_get(url, decrypt_emails=True)
+            self._raise_if_stopped()
 
             # With page_load_strategy='eager' the driver returns as soon as the DOM
             # is interactive, but JS-rendered job content may not be painted yet.
@@ -1200,7 +1329,7 @@ class NvoidsScraper(BaseScraper):
             )
             if not _HAS_CONTENT(body_text):
                 for _ in range(20):  # up to 10s (20 × 0.5s)
-                    time.sleep(0.5)
+                    self._sleep(0.5)
                     body_text = self.driver.find_element(By.TAG_NAME, "body").text
                     if _HAS_CONTENT(body_text):
                         break
@@ -1236,7 +1365,8 @@ class NvoidsScraper(BaseScraper):
                 return "Skipped (Too Old)"
 
             # Scroll through the JD like a person reading it (live pages only).
-            _human_read_scroll(self.driver)
+            _human_read_scroll(self.driver, stop_check=self._should_stop)
+            self._raise_if_stopped()
 
             emails        = _extract_recruiter_emails(body_text)
             phone_num     = ", ".join(_extract_all_phones(body_text))
@@ -1483,7 +1613,8 @@ class NvoidsScraper(BaseScraper):
 
             if not self.skip_email:
                 self.log(f"[Nvoids] Processing email for: {title}")
-            
+
+            self._raise_if_stopped()
             status = self.pipeline.process_job(raw_job, skip_email=self.skip_email)
 
             if "Matched Skills Info" in raw_job:
@@ -1502,6 +1633,8 @@ class NvoidsScraper(BaseScraper):
                     self.log(f"[Nvoids] matched skills: {skills_str}")
                 else:
                     self.log(f"[Nvoids] matched skills: None (Name Affinity/Exact Match boost only)")
+            elif raw_job.get("Resume Used"):
+                self.log(f"[Nvoids] matched resume: '{raw_job.get('Resume Used')}'")
 
             if phone_num:
                 self.log(f"[Pipeline] {status}: {title} (Phone: {phone_num})")
@@ -1513,6 +1646,9 @@ class NvoidsScraper(BaseScraper):
             else:
                 self.log(f"[Pipeline] {status}: {title}")
             return status
+
+        except _ScraperStopped:
+            raise
 
         except Exception as e:
             self.log(f"[Nvoids] Error on {url}: {e}\n{traceback.format_exc()}")
@@ -1535,20 +1671,23 @@ class NvoidsScraper(BaseScraper):
                    After the hard sleep the new document is loading. We wait
                    here until it reports fully loaded (all resources fetched).
         """
-        # Phase 1: unconditional sleep so the old page has time to unload
-        time.sleep(random.uniform(min_wait, max_wait))
+        # Phase 1: interruptible sleep so the old page has time to unload
+        self._sleep(random.uniform(min_wait, max_wait))
 
         # Phase 2: poll until the new page's DOM + resources are all loaded
         try:
-            WebDriverWait(self.driver, 30).until(
-                lambda d: d.execute_script("return document.readyState") == "complete"
+            self._wait_for_condition(
+                30,
+                lambda d: d.execute_script("return document.readyState") == "complete",
             )
+        except _ScraperStopped:
+            raise
         except Exception:
             pass   # If still not complete after 30s, proceed with whatever is loaded
 
     # ── Navigation helper ─────────────────────────────────────────────────────
 
-    def _safe_get(self, url: str, timeout: int = 60, decrypt_emails: bool = False):
+    def _safe_get(self, url: str, timeout: int = 30, decrypt_emails: bool = False):
         """
         Navigate to `url` with dead-driver recovery built in.
         If the ChromeDriver process has died (ReadTimeoutError / WebDriverException),
@@ -1560,17 +1699,21 @@ class NvoidsScraper(BaseScraper):
         """
         from selenium.common.exceptions import WebDriverException
 
+        self._raise_if_stopped()
+
         def _attempt(drv):
+            self._raise_if_stopped()
             drv.set_page_load_timeout(timeout)
             try:
                 drv.get(url)
             except TimeoutException:
+                self._raise_if_stopped()
                 self.log(f"[Nvoids] Page load exceeded {timeout}s; using partial DOM: {url}")
                 try:
                     drv.execute_script("window.stop();")
                 except Exception:
                     pass
-                time.sleep(2)
+                self._sleep(2)
             finally:
                 try:
                     drv.set_page_load_timeout(300)
@@ -1580,7 +1723,10 @@ class NvoidsScraper(BaseScraper):
         # ── First attempt ─────────────────────────────────────────────
         try:
             _attempt(self.driver)
+        except _ScraperStopped:
+            raise
         except (WebDriverException, OSError, Exception) as exc:
+            self._raise_if_stopped()
             # Detect a dead-driver connection error (urllib3 ReadTimeoutError
             # or "connection refused" both bubble up as WebDriverException or OSError)
             err_str = str(exc).lower()
@@ -1601,9 +1747,12 @@ class NvoidsScraper(BaseScraper):
         # This covers the case where driver.get() returned early but JS
         # is still building the page structure.
         try:
-            WebDriverWait(self.driver, 20).until(
-                lambda d: d.execute_script("return document.readyState") in ("interactive", "complete")
+            self._wait_for_condition(
+                20,
+                lambda d: d.execute_script("return document.readyState") in ("interactive", "complete"),
             )
+        except _ScraperStopped:
+            raise
         except Exception:
             pass
 
@@ -1611,7 +1760,7 @@ class NvoidsScraper(BaseScraper):
         # only on pages that actually contain emails (detail pages), and
         # after a jittered delay so it never fires at a constant offset.
         if decrypt_emails:
-            time.sleep(random.uniform(0.4, 1.5))
+            self._sleep(random.uniform(0.4, 1.5))
             try:
                 decrypt_script = """
             (function() {
@@ -1660,7 +1809,7 @@ class NvoidsScraper(BaseScraper):
                 self.log(f"[Nvoids] Warning: Cloudflare email decryption script injection failed: {je}")
 
         # ── Human pause — let CSS paint + any lazy JS settle ─────────
-        _human_pause(0.5, 1.0)
+        _human_pause(0.5, 1.0, stop_check=self._should_stop)
 
     # ── Company extractor ─────────────────────────────────────────────────────
 

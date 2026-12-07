@@ -30,6 +30,12 @@ def fix_chromedriver_permissions():
     Returns:
         bool: True if at least one driver was found and successfully patched, False otherwise.
     """
+    if platform.system() == "Windows":
+        # Windows does not use Unix execute bits. Selenium Manager selects the
+        # matching driver; touching every historical cache entry only adds
+        # startup latency/noise and can collide with active browser processes.
+        return False
+
     print("Fixing ChromeDriver permissions...")
     
     # Get user's home directory

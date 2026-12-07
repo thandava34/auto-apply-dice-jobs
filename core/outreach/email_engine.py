@@ -1,8 +1,9 @@
 """
-EmailEngine – Supports five email providers:
+EmailEngine – Supports six email providers:
 
   outlook      → Native Outlook Desktop (win32com) — Windows only
   outlook_web  → Outlook Web via Selenium persistent browser session
+  outlook_api → Outlook / Microsoft 365 via OAuth2 Microsoft Graph API
   gmail_web    → Gmail Web (mail.google.com) via Selenium
   gmail_api    → Gmail via OAuth2 API (real Drafts + Send, no browser needed)
   zoho_web     → Zoho Mail (mail.zoho.com) via Selenium
@@ -28,6 +29,7 @@ History:
 """
 
 import os
+import sys
 import time
 import html as html_lib
 import threading
@@ -37,6 +39,7 @@ from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
 from core.outreach.mail_contract import address_list, normalized_text, verify_mime
 from core.outreach.web_mail_safety import WebMailSafety
+from core.credential_store import unprotect_secret, write_protected_file
 
 
 class EmailEngine:
@@ -49,6 +52,8 @@ class EmailEngine:
     # for every email batch (mirrors the Outlook Web driver cache above).
     _gmail_service = None
     _gmail_service_key = None
+    _outlook_graph_client = None
+    _outlook_graph_client_key = None
     # 'gmail.compose' covers both draft creation AND sending — one scope needed.
     _GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.compose"]
     _dispatch_lock = threading.RLock()
@@ -187,14 +192,31 @@ class EmailEngine:
             return validation_error
 
         provider  = self.config.get("email_provider", "outlook_web").lower().strip()
+        if provider == "outlook_graph":
+            provider = "outlook_api"  # Compatibility for saved settings and direct callers.
         send_mode = self.config.get("send_mode", "draft").lower().strip()
+        if (provider == "outlook_api" and send_mode == "send"
+                and self.config.get("_outlook_send_approved") is not True):
+            return "Error: Approve this Outlook API send run before starting, or switch to Draft mode"
 
         adapters = {"outlook": self._send_outlook, "outlook_web": self._send_outlook_web,
+                    "outlook_api": self._send_outlook_graph,
                     "gmail_web": self._send_gmail_web, "gmail_api": self._send_gmail_api,
                     "zoho_web": self._send_zoho_web}
         if provider in adapters:
             try:
-                result = adapters[provider](job_record, resume_path, email_body, subject, send_mode)
+                if resume_path:
+                    from contextlib import ExitStack
+                    from core.resume_attachment import verified_upload_path
+                    with ExitStack() as attachments:
+                        try:
+                            upload_path = attachments.enter_context(
+                                verified_upload_path(resume_path, job_record.get('ATS Resume Hash')))
+                        except (OSError, ValueError):
+                            return "Needs Review: Selected resume could not be pinned; compare again"
+                        result = adapters[provider](job_record, upload_path, email_body, subject, send_mode)
+                else:
+                    result = adapters[provider](job_record, resume_path, email_body, subject, send_mode)
             except Exception as exc:
                 result = f"Error: {exc}"
             if str(result).startswith("Error:") and (self._web_action_started or self._web_compose_started):
@@ -215,6 +237,8 @@ class EmailEngine:
     # ──────────────────────────────────────────────────────────────────────────
 
     def _send_outlook(self, job_record, resume_path, email_body, subject, send_mode):
+        if sys.platform != "win32":
+            return "Error: Native Outlook Desktop (win32com) is Windows-only. Use outlook_api, outlook_web, gmail_api, gmail_web, or zoho_web on macOS."
         com_initialized = False
         try:
             try:
@@ -368,8 +392,14 @@ class EmailEngine:
         return until_ready(ready, timeout, cancelled=EmailEngine._cancel_check, stage='mail control', log=print)
 
     @staticmethod
-    def _wait_for_send_confirmation(driver, provider: str, timeout: int = 12) -> bool:
-        """Require a provider status notification after clicking Send."""
+    def _wait_for_send_confirmation(
+        driver,
+        provider: str,
+        timeout: int = 12,
+        subject_element=None,
+        ready_xpath: str = "",
+    ) -> bool:
+        """Require explicit sent toast or verified Outlook compose completion with zero errors."""
         provider_xpaths = {
             "outlook_web": (
                 "//*[@role='alert' and contains(translate(.,'SENT','sent'),'sent')]"
@@ -389,15 +419,51 @@ class EmailEngine:
         xpath = provider_xpaths.get(provider)
         if not xpath:
             return False
-        end_time = time.time() + timeout
-        while time.time() < end_time:
+        err_pattern = re.compile(
+            r"not\s+(?:be\s+)?sent|couldn.?t|could\s+not|can.?t\s+send|unable|failed|error|invalid|missing|required|send anyway|undeliver|blocked|rejected",
+            re.I,
+        )
+        end_time = time.monotonic() + float(timeout)
+        settle = min(0.6, max(0.0, float(timeout) * 0.3))
+        poll_interval = min(0.25, max(0.02, float(timeout) * 0.1))
+        closed_since = None
+        while time.monotonic() < end_time:
             try:
-                if any(el.is_displayed() and not re.search(r"not sent|couldn.t|unable|failed|error", el.text, re.I)
-                       for el in driver.find_elements("xpath", xpath)):
+                alerts = driver.find_elements("xpath", "//*[@role='alert' or @role='dialog']")
+                if any(el.is_displayed() and err_pattern.search(el.text or "") for el in alerts):
+                    return False
+            except Exception:
+                pass
+            try:
+                if any(
+                    el.is_displayed() and not err_pattern.search(el.text or "")
+                    for el in driver.find_elements("xpath", xpath)
+                ):
                     return True
             except Exception:
                 pass
-            time.sleep(0.25)
+            if provider == "outlook_web" and subject_element is not None:
+                try:
+                    sending_active = any(
+                        el.is_displayed() and re.search(r"\bsending\b", el.text or "", re.I)
+                        for el in driver.find_elements("xpath", "//*[@role='alert' or @role='status']")
+                    )
+                    compose_gone = WebMailSafety.compose_closed(subject_element)
+                    mailbox_active = (
+                        any(el.is_displayed() for el in driver.find_elements("xpath", ready_xpath))
+                        if ready_xpath
+                        else True
+                    )
+                    if compose_gone and mailbox_active and not sending_active:
+                        if closed_since is None:
+                            closed_since = time.monotonic()
+                        elif time.monotonic() - closed_since >= settle:
+                            return True
+                    else:
+                        closed_since = None
+                except Exception:
+                    closed_since = None
+            time.sleep(poll_interval)
         return False
 
     @staticmethod
@@ -440,53 +506,95 @@ class EmailEngine:
         """Upload once, then require a completed attachment in this compose."""
         timeout = float(self.config.get("attachment_timeout_seconds", 45))
         return WebMailSafety.attach(driver, self._compose_root, resume_path, timeout,
-                                    cancelled=getattr(self, 'cancel_requested', lambda: False), log=self.log)
+                                    cancelled=getattr(self, 'cancel_requested', lambda: False), log=self.log,
+                                    input_timeout=5 if self.config.get('email_provider') == 'outlook_web' else 0)
 
-    def _attach_file_outlook_legacy(self, driver, resume_path: str):
-        """Find the best file input and attach the resume (used by Outlook/Gmail web)."""
-        resume_path = self.resolve_valid_resume_path(resume_path, log_fn=self.log)
-        if not (resume_path and os.path.exists(resume_path)):
-            self.log("[EmailEngine] ⚠️ Warning: No valid resume path available for attachment.")
+    def _attach_file_outlook_web(self, driver, resume_path):
+        """Upload once in Outlook Web across its compose/ribbon DOM without native dialogs."""
+        if self._compose_root is None or not resume_path or not os.path.isfile(resume_path):
             return False
-        abs_path = os.path.abspath(resume_path)
-        try:
-            # Unhide any hidden file inputs in DOM
-            driver.execute_script("""
-                var fileInputs = document.querySelectorAll('input[type="file"], input[id*="file"], input[name*="file"], input[id*="attach"]');
-                for (var i = 0; i < fileInputs.length; i++) {
-                    var fi = fileInputs[i];
-                    fi.style.display = 'block';
-                    fi.style.visibility = 'visible';
-                    fi.style.opacity = '1';
-                    fi.style.position = 'fixed';
-                    fi.style.top = '10px';
-                    fi.style.left = '10px';
-                    fi.style.zIndex = '999999';
-                    fi.removeAttribute('disabled');
-                }
-            """)
-            time.sleep(0.3)
+        scope = WebMailSafety.outlook_compose_scope(driver, self._compose_root)
+        filename = os.path.basename(resume_path)
+        if WebMailSafety.attachment_complete(scope, filename, presence_only=True):
+            return False
+        timeout = float(self.config.get("attachment_timeout_seconds", 45))
+        cancelled = getattr(self, 'cancel_requested', lambda: False)
 
-            file_inputs = driver.find_elements("xpath", "//input[@type='file' or contains(@id,'file') or contains(@id,'attach')]")
-            for fi in file_inputs:
-                accept = fi.get_attribute("accept") or ""
-                if "image" in accept.lower() and "pdf" not in accept.lower() and "doc" not in accept.lower():
-                    continue
+        def doc_inputs():
+            return [el for el in driver.find_elements("xpath", "//input[@type='file']")
+                    if not el.get_attribute("disabled")]
+
+        def has_usable_input():
+            for control in (scope.find_elements("xpath", ".//input[@type='file']") + doc_inputs()):
+                accept = (control.get_attribute("accept") or "").lower()
+                if "image" not in accept or any(ext in accept for ext in ("pdf", "doc", "*/*")):
+                    return control
+            return None
+
+        from utils.adaptive_wait import until_ready
+        control = None
+        try:
+            control = until_ready(has_usable_input, min(2.0, timeout), cancelled=cancelled,
+                                  stage='Outlook attachment input', log=self.log)
+        except TimeoutError:
+            control = None
+
+        cdp_active = False
+        try:
+            if control is None:
+                exec_cdp = getattr(driver, "execute_cdp_cmd", None)
+                if callable(exec_cdp):
+                    try:
+                        exec_cdp("Page.setInterceptFileChooserDialog", {"enabled": True})
+                        cdp_active = True
+                    except Exception:
+                        cdp_active = False
+                attach_xpath = (
+                    ".//button[@data-unique-id='Ribbon-Attach' or @aria-label='Attach' "
+                    "or @aria-label='Attach file' or @title='Attach' or @title='Attach file' "
+                    "or starts-with(@aria-label, 'Attach ')]"
+                )
+                attach_btns = [e for e in scope.find_elements("xpath", attach_xpath)
+                               if e.is_displayed() and e.is_enabled()]
+                if not attach_btns:
+                    attach_btns = [e for e in driver.find_elements("xpath", "//" + attach_xpath[3:])
+                                   if e.is_displayed() and e.is_enabled()]
+                if attach_btns:
+                    try:
+                        attach_btns[0].click()
+                    except Exception:
+                        driver.execute_script("arguments[0].click();", attach_btns[0])
+                    deadline = time.monotonic() + min(3.0, max(0.5, timeout))
+                    browse_clicked = False
+                    while time.monotonic() < deadline and not cancelled():
+                        if has_usable_input() is not None:
+                            break
+                        if not browse_clicked:
+                            browse_xpath = (
+                                "//*[@role='menuitem' or self::button or self::div[@role='button']]"
+                                "[contains(normalize-space(.),'Browse this computer') "
+                                "or contains(@aria-label,'Browse this computer')]"
+                            )
+                            browse = [e for e in driver.find_elements("xpath", browse_xpath) if e.is_displayed()]
+                            if browse:
+                                try:
+                                    browse[0].click()
+                                except Exception:
+                                    driver.execute_script("arguments[0].click();", browse[0])
+                                browse_clicked = True
+                        time.sleep(0.15)
+            return WebMailSafety.attach(
+                driver, scope, resume_path, timeout,
+                cancelled=cancelled, log=self.log,
+                input_timeout=min(5.0, timeout) if control is None else 0,
+                fallback_inputs=doc_inputs,
+            )
+        finally:
+            if cdp_active:
                 try:
-                    fi.send_keys(abs_path)
-                    driver.execute_script("""
-                        arguments[0].dispatchEvent(new Event('change', { bubbles: true }));
-                        arguments[0].dispatchEvent(new Event('input', { bubbles: true }));
-                    """, fi)
-                    self.log(f"[EmailEngine] Resume attached: {os.path.basename(abs_path)}")
-                    time.sleep(4)   # Wait for upload indicator
-                    return True
+                    driver.execute_cdp_cmd("Page.setInterceptFileChooserDialog", {"enabled": False})
                 except Exception:
-                    continue
-            self.log("[EmailEngine] Warning: Could not find a suitable file input for attachment.")
-        except Exception as e:
-            self.log(f"[EmailEngine] Attachment warning: {e}")
-        return False
+                    pass
 
     def _attach_file_zoho(self, driver, resume_path):
         """Upload in Zoho's HTML attachment modal; never use a native Open dialog."""
@@ -540,17 +648,11 @@ class EmailEngine:
 
     @staticmethod
     def _outlook_ready_button(driver, xpath, timeout):
-        from selenium.webdriver.support.ui import WebDriverWait
-        from selenium.common.exceptions import StaleElementReferenceException
-        def ready(current):
-            for button in current.find_elements("xpath", xpath):
-                try:
-                    if button.is_displayed() and button.is_enabled():
-                        return button
-                except StaleElementReferenceException:
-                    continue
-            return False
-        return WebDriverWait(driver, timeout, poll_frequency=.25).until(ready)
+        from utils.adaptive_wait import until_ready
+        def ready():
+            visible = [e for e in driver.find_elements("xpath", xpath) if e.is_displayed() and e.is_enabled()]
+            return visible[0] if visible else False
+        return until_ready(ready, timeout, cancelled=EmailEngine._cancel_check, stage='Outlook mailbox readiness', log=print)
 
     def _send_outlook_web(self, job_record, resume_path, email_body, subject, send_mode):
         try:
@@ -581,12 +683,16 @@ class EmailEngine:
 
             try:
                 new_mail_btn = self._outlook_ready_button(driver, new_mail_xpath, 20)
+            except InterruptedError:
+                raise
             except Exception:
                 self.log("[EmailEngine] ⚠️ Please sign in to Outlook in the browser window!")
                 self.log("[EmailEngine] (Waiting up to 5 minutes for you to log in...)")
                 new_mail_btn = self._outlook_ready_button(driver, new_mail_xpath, 300)
             self.log(f"[EmailEngine] Outlook mailbox ready in {time.monotonic() - ready_started:.1f}s; composing now.")
 
+            WebMailSafety.no_open_compose(driver)
+            self._web_compose_started = True
             try:
                 new_mail_btn.click()
             except Exception:
@@ -651,7 +757,8 @@ class EmailEngine:
 
             # Attachment is required by default; never continue after a silent
             # upload failure.
-            if self.config.get("require_resume_attachment", True) and not self._attach_file_outlook_legacy(driver, resume_path):
+            self._compose_root = WebMailSafety.bind(driver, subj_input)
+            if (resume_path or self.config.get("require_resume_attachment", True)) and not self._attach_file_outlook_web(driver, resume_path):
                 return "Error: Resume attachment could not be verified in Outlook Web"
 
             # Send or Draft
@@ -663,63 +770,64 @@ class EmailEngine:
                         "or @title='Send (Ctrl+Enter)']"
                     )
                     send_btn = get_visible(send_btn_xpath, timeout=5)
-                    send_btn.click()
-                    if self._wait_for_send_confirmation(driver, "outlook_web"):
+                    try:
+                        send_btn.click()
+                    except Exception:
+                        driver.execute_script("arguments[0].click();", send_btn)
+                    if self._wait_for_send_confirmation(
+                        driver,
+                        "outlook_web",
+                        timeout=15,
+                        subject_element=subj_input,
+                        ready_xpath=new_mail_xpath,
+                    ):
                         return "Sent"
                     return "Error: Outlook Send clicked but no sent confirmation was detected"
                 except Exception as e:
                     return f"Error: Could not click Send ({e})"
             else:
-                try:
-                    save_xpath = "//button[@name='Save draft' or @title='Save draft' or @aria-label='Save draft']"
-                    save_btn = get_visible(save_xpath, timeout=2)
-                    driver.execute_script("arguments[0].click();", save_btn)
-                    time.sleep(1.5)
-                except Exception as e:
-                    self.log(f"[EmailEngine] Explicit Save draft failed ({e}), using Ctrl+S")
-                    try:
-                        body_div = get_visible("//div[contains(@aria-label,'Message body') and @role='textbox']", timeout=2)
-                        body_div.send_keys(Keys.CONTROL, "s")
-                        time.sleep(1.5)
-                    except Exception:
-                        pass
-
-                # Dismiss discard popup if appeared
-                try:
-                    cancel_xpath = "//button[.='Cancel' or .='Keep' or @aria-label='Cancel' or @aria-label='Keep']"
-                    cancel_btns = driver.find_elements("xpath", cancel_xpath)
-                    if cancel_btns:
-                        driver.execute_script("arguments[0].click();", cancel_btns[-1])
-                        time.sleep(1)
-                except Exception:
-                    pass
-
-                # Close compose window
-                try:
-                    close_xpath = "//button[(@title='Close' or @aria-label='Close' or @title='Close (Esc)') and not(ancestor::*[contains(@aria-label, 'To') or contains(@aria-label, 'Cc') or contains(@aria-label, 'Bcc')])]"
-                    close_btns = driver.find_elements("xpath", close_xpath)
-                    visible_closes = [btn for btn in close_btns if btn.is_displayed()]
-                    if visible_closes:
-                        driver.execute_script("arguments[0].click();", visible_closes[-1])
-                        time.sleep(1)
-                except Exception as e:
-                    self.log(f"[EmailEngine] Close button warning: {e}")
-
-                try:
-                    keep_xpath = "//button[.='Cancel' or .='Keep' or .='Save' or @aria-label='Cancel' or @aria-label='Keep' or @aria-label='Save']"
-                    keep_btns = driver.find_elements("xpath", keep_xpath)
-                    if keep_btns:
-                        driver.execute_script("arguments[0].click();", keep_btns[-1])
-                        time.sleep(1)
-                except Exception:
-                    pass
-
-                return "Draft"
+                return self._save_outlook_web_draft(driver, self._compose_root, subj_input, body_div)
 
         except Exception as e:
             import traceback
             self.log(f"[EmailEngine] Outlook Web error: {e}\n{traceback.format_exc()}")
             return f"Error: {e}"
+
+    def _save_outlook_web_draft(self, driver, root, subject, body):
+        """Require fresh provider evidence; never click a global Close/Keep/Discard."""
+        from utils.adaptive_wait import until_ready
+        from selenium.webdriver.common.keys import Keys
+
+        saved_xpath = ("//*[@role='status' or @role='alert' or not(*)]"
+                       "[normalize-space(.)='Draft saved' or normalize-space(.)='Saved to Drafts' "
+                       "or normalize-space(.)='Saved to drafts' or normalize-space(.)='All changes saved' "
+                       "or starts-with(normalize-space(.),'Draft saved at ')]")
+
+        def notices():
+            # Use exact full-text matches; 'not saved' must not count.
+            return {(el.id, el.text.strip()) for el in driver.find_elements("xpath", saved_xpath) if el.is_displayed()}
+
+        save = WebMailSafety.outlook_action(root, ('Save draft', 'Save Draft'))
+        if save is not None or not any(el.is_displayed() for el in root.find_elements("xpath", "." + saved_xpath)):
+            before = notices()
+            if save is not None:
+                save.click()
+            else:
+                body.send_keys(Keys.CONTROL, "s")
+            try:
+                until_ready(lambda: notices() - before, 12, stage='Outlook draft saved')
+            except TimeoutError:
+                return 'Unconfirmed: Outlook Web did not confirm the draft was saved.'
+
+        if not WebMailSafety.compose_closed(subject):
+            close = WebMailSafety.outlook_action(root, ('Close (Esc)', 'Close compose', 'Close draft'))
+            if close is not None:
+                close.click()
+                try:
+                    until_ready(lambda: WebMailSafety.compose_closed(subject), 5, stage='Outlook compose closed')
+                except TimeoutError:
+                    pass  # A subsequent compose guard will stop before any new write.
+        return 'Draft'
 
     # ──────────────────────────────────────────────────────────────────────────
     # Gmail Web via Selenium
@@ -1137,7 +1245,7 @@ class EmailEngine:
             return False, f"OAuth client JSON not found: {secret_path}"
         try:
             with open(secret_path, "r", encoding="utf-8") as handle:
-                payload = json.load(handle)
+                payload = json.loads(unprotect_secret(handle.read()))
             client = payload.get("installed")
             required = {"client_id", "client_secret", "auth_uri", "token_uri"}
             if isinstance(payload.get("web"), dict) and not isinstance(client, dict):
@@ -1153,7 +1261,7 @@ class EmailEngine:
         if os.path.exists(token_path):
             try:
                 with open(token_path, "r", encoding="utf-8") as handle:
-                    token_payload = json.load(handle)
+                    token_payload = json.loads(unprotect_secret(handle.read()))
                 if "installed" in token_payload or "web" in token_payload:
                     return False, (
                         "Local Token File points to an OAuth client-secret JSON. "
@@ -1212,14 +1320,23 @@ class EmailEngine:
         if not valid:
             raise ValueError(status)
 
+        import json
         from google.oauth2.credentials import Credentials
         from google_auth_oauthlib.flow import InstalledAppFlow
         from google.auth.transport.requests import Request
         from googleapiclient.discovery import build
 
         creds = None
+        legacy_token = None
         if os.path.exists(token_path):
-            creds = Credentials.from_authorized_user_file(token_path, EmailEngine._GMAIL_SCOPES)
+            with open(token_path, "r", encoding="utf-8") as handle:
+                stored = handle.read()
+            decoded = unprotect_secret(stored)
+            if decoded == stored:
+                legacy_token = stored
+                creds = Credentials.from_authorized_user_file(token_path, EmailEngine._GMAIL_SCOPES)
+            else:
+                creds = Credentials.from_authorized_user_info(json.loads(decoded), EmailEngine._GMAIL_SCOPES)
 
         if not creds and not recover_invalid_token:
             raise RuntimeError(
@@ -1239,6 +1356,9 @@ class EmailEngine:
                             "Stored Gmail authorization expired or was revoked. "
                             "Open Email Config and click Connect / Re-authorize Gmail API."
                         ) from None
+                    if legacy_token is not None:
+                        write_protected_file(token_path, legacy_token)
+                        legacy_token = None
                     backup_path = self._quarantine_gmail_token(token_path)
                     self.log(
                         "[EmailEngine] Starting fresh Gmail consent after Google rejected "
@@ -1253,13 +1373,17 @@ class EmailEngine:
                 )
 
             if not creds or not creds.valid:
-                flow = InstalledAppFlow.from_client_secrets_file(secret_path, EmailEngine._GMAIL_SCOPES)
+                with open(secret_path, "r", encoding="utf-8") as handle:
+                    stored_client = handle.read()
+                client = unprotect_secret(stored_client)
+                if client == stored_client:
+                    flow = InstalledAppFlow.from_client_secrets_file(secret_path, EmailEngine._GMAIL_SCOPES)
+                else:
+                    flow = InstalledAppFlow.from_client_config(json.loads(client), EmailEngine._GMAIL_SCOPES)
                 creds = flow.run_local_server(port=0)
-            token_dir = os.path.dirname(token_path)
-            if token_dir:
-                os.makedirs(token_dir, exist_ok=True)
-            with open(token_path, "w", encoding="utf-8") as f:
-                f.write(creds.to_json())
+            write_protected_file(token_path, creds.to_json())
+        elif legacy_token is not None:
+            write_protected_file(token_path, creds.to_json())
 
         EmailEngine._gmail_service = build("gmail", "v1", credentials=creds)
         EmailEngine._gmail_service_key = cache_key
@@ -1358,6 +1482,72 @@ class EmailEngine:
                     )
                 self.log(f"[EmailEngine] Gmail API error: {e}")
                 return f"Error: {e}"
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # Outlook API (OAuth2 / Microsoft Graph)
+    # A public desktop client uses a client ID, never a client secret.
+    # ─────────────────────────────────────────────────────────────────────────────
+
+    def _get_outlook_graph_client(self):
+        from core.outreach.outlook_graph import OutlookGraphClient
+
+        client = OutlookGraphClient(self.config, log_fn=self.log)
+        key = (client.client_id, client.tenant, client.cache_path, client._configuration_error)
+        if EmailEngine._outlook_graph_client is None or EmailEngine._outlook_graph_client_key != key:
+            EmailEngine._outlook_graph_client = client
+            EmailEngine._outlook_graph_client_key = key
+        else:
+            EmailEngine._outlook_graph_client.log = self.log
+        return EmailEngine._outlook_graph_client
+
+    def outlook_graph_configuration_status(self) -> tuple[bool, str]:
+        """Perform local validation only; never authorize or modify a mailbox."""
+        return self._get_outlook_graph_client().configuration_status()
+
+    def outlook_graph_has_cached_account(self) -> bool:
+        """Read the local token cache without refreshing or accessing the mailbox."""
+        return self._get_outlook_graph_client().has_cached_account()
+
+    def authorize_outlook_graph(self) -> str:
+        """Open explicit Microsoft consent and return the selected account identity."""
+        with self._dispatch_lock:
+            return self._get_outlook_graph_client().authorize()
+
+    def check_outlook_graph_connection(self) -> str:
+        with self._dispatch_lock:
+            return self._get_outlook_graph_client().check_connection()
+
+    def _send_outlook_graph(self, job_record, resume_path, email_body, subject, send_mode):
+        try:
+            client = self._get_outlook_graph_client()
+
+            def action_started():
+                self._web_action_started = True
+
+            html = self.config.get("outlook_api_html_body") is True
+            message_id = client.create_verified_draft(
+                job_record,
+                subject,
+                email_body,
+                resume_path,
+                action_started,
+                **({"body_is_html": True} if html else {}),
+            )
+            self.last_provider_receipt = {
+                "provider": self.config.get("email_provider", "outlook_graph"),
+                "draft_id": message_id,
+                "content_verified": True,
+            }
+            if send_mode == "draft":
+                return "Draft"
+            if getattr(self, "cancel_requested", lambda: False)():
+                return "Error: Outlook draft was saved. Sending was cancelled."
+            client.send_draft(message_id)
+            self.last_provider_receipt.update({"message_id": message_id, "submitted_to_outbox": True})
+            return "Sent"
+        except Exception as exc:
+            self.log(f"[EmailEngine] Outlook API error: {exc}")
+            return f"Error: {exc}"
 
     @staticmethod
     def _html_wrap(plain_text: str, font_family: str = "Arial", font_size: str = "14px") -> str:

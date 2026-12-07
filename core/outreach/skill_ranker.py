@@ -1,39 +1,17 @@
 """
 SkillRanker – RAG-based personal skill relevance extractor.
 
-Uses sentence-transformers (local, free) to semantically compare YOUR
-resume skills against a job description, then returns them ranked by
-how relevant they are to that specific JD.
-
-Why this beats a static keyword list
-──────────────────────────────────────
-• "PySpark" and "distributed computing" score high together even if
-  the JD never spells out PySpark explicitly — semantic overlap.
-• Your most impressive/specific skills (Databricks, Delta Lake) beat
-  generic ones (Python, SQL) when the JD is specifically asking for them.
-• Zero API cost — runs entirely on CPU with an 80 MB local model.
-• First call downloads the model (~5-15 s). Every call after is ~50 ms.
-
-Usage
-──────
-    ranker = SkillRanker(["Python", "Databricks", "PySpark", "Kafka"])
-    keywords = ranker.rank_skills(job_description_text, top_k=6)
-    # → "Databricks, PySpark, Kafka, Python"
+Uses the shared local FastEmbed ONNX model (`core.embedding_service`) to
+semantically compare YOUR resume skills against a job description, then returns
+them ranked by relevance without loading a second PyTorch/SentenceTransformer
+model into memory.
 """
 
 import re
 import logging
+import numpy as np
 
 logger = logging.getLogger(__name__)
-
-# ── Optional fast path: if the user doesn't have sentence-transformers,
-#    we degrade gracefully instead of crashing the scraper on import.
-try:
-    from sentence_transformers import SentenceTransformer, util as st_util
-    import torch
-    _ST_AVAILABLE = True
-except ImportError:
-    _ST_AVAILABLE = False
 
 
 # ── "Required Skills" section header patterns ──────────────────────────────
@@ -173,58 +151,64 @@ def extract_skills_section(body_text: str) -> list[str]:
 class SkillRanker:
     """
     Ranks a candidate's personal skills by semantic relevance to a specific
-    job description using a locally-run sentence-transformer model.
+    job description using the shared local FastEmbed ONNX embedding service.
 
-    Falls back gracefully if sentence-transformers is not installed.
+    Falls back gracefully if fastembed / embedding_service is unavailable.
     """
 
-    # all-MiniLM-L6-v2: 80 MB, CPU-friendly, ~50 ms per encode
-    MODEL_NAME = "all-MiniLM-L6-v2"
+    MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
-    def __init__(self, my_skills: list[str], log_callback=None):
+    def __init__(self, my_skills: list[str], log_callback=None, embed_fn=None):
         self.log = log_callback or logger.info
         self.my_skills = [s.strip() for s in my_skills if s.strip()]
-        self._model = None
+        self._embed_fn = embed_fn or self._default_embed
+        self._indexed_skills: list[str] = []
         self._skill_embeddings = None
-
-        if not _ST_AVAILABLE:
-            self.log(
-                "[SkillRanker] WARNING: sentence-transformers not installed. "
-                "Install with: pip install sentence-transformers\n"
-                "              Falling back to regex keyword extraction."
-            )
-            return
 
         if len(self.my_skills) < 1:
             self.log("[SkillRanker] No personal skills configured -- RAG disabled.")
             return
 
         try:
+            vectors = []
+            indexed = []
+            for skill in self.my_skills:
+                unit = self._normalize(self._embed_fn(skill))
+                if unit is not None:
+                    vectors.append(unit)
+                    indexed.append(skill)
+            if not vectors:
+                self.log("[SkillRanker] WARNING - No valid skill embeddings generated. Using regex fallback.")
+                return
+            self._indexed_skills = indexed
+            self._skill_embeddings = np.vstack(vectors)
             self.log(
-                f"[SkillRanker] Loading '{self.MODEL_NAME}' model "
-                "(first run downloads ~80 MB)..."
-            )
-            self._model = SentenceTransformer(self.MODEL_NAME)
-            # Pre-encode the user's skills once at startup -- reused for every JD
-            self._skill_embeddings = self._model.encode(
-                self.my_skills,
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
-            self.log(
-                f"[SkillRanker] OK - Ready. "
-                f"Indexed {len(self.my_skills)} personal skill(s)."
+                f"[SkillRanker] OK - Ready (shared ONNX). "
+                f"Indexed {len(self._indexed_skills)} personal skill(s)."
             )
         except Exception as exc:
             self.log(f"[SkillRanker] ERROR - Model load failed: {exc}. Using regex fallback.")
-            self._model = None
+            self._indexed_skills = []
             self._skill_embeddings = None
+
+    def _default_embed(self, text: str):
+        from core.embedding_service import embed
+        return embed(text, name=self.MODEL_NAME)
+
+    @staticmethod
+    def _normalize(vector) -> np.ndarray | None:
+        arr = np.asarray(vector, dtype=np.float32)
+        if arr.ndim != 1 or arr.size == 0 or not np.isfinite(arr).all():
+            return None
+        norm = float(np.linalg.norm(arr))
+        if norm <= 1e-12:
+            return None
+        return arr / norm
 
     @property
     def is_available(self) -> bool:
-        """True if the model loaded successfully and is ready to rank."""
-        return self._model is not None and self._skill_embeddings is not None
+        """True if embeddings loaded successfully and are ready to rank."""
+        return self._skill_embeddings is not None and len(self._indexed_skills) > 0
 
     def rank_skills(self, jd_text: str, top_k: int = 6) -> str:
         """
@@ -232,31 +216,23 @@ class SkillRanker:
         ranked by cosine similarity to the JD embedding.
 
         Returns an empty string if ranking is unavailable (model not loaded,
-        no personal skills configured, or sentence-transformers not installed).
+        no personal skills configured, or embedding service unavailable).
         """
         if not self.is_available or not jd_text.strip():
             return ""
 
         try:
-            # Encode the JD — semantic meaning is dense in the first ~1500 chars,
-            # using more chars adds latency without meaningful accuracy gain.
-            jd_embedding = self._model.encode(
-                jd_text[:1500],
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
-            # Cosine similarity: shape (1, n_skills)
-            scores = st_util.cos_sim(jd_embedding, self._skill_embeddings)[0]
+            jd_vec = self._normalize(self._embed_fn(jd_text[:1500]))
+            if jd_vec is None:
+                return ""
+            scores = self._skill_embeddings @ jd_vec
+            k = min(top_k, len(self._indexed_skills))
+            top_indices = np.argsort(-scores, kind='stable')[:k]
 
-            k = min(top_k, len(self.my_skills))
-            top_indices = torch.topk(scores, k=k).indices.tolist()
-
-            ranked = [self.my_skills[i] for i in top_indices if scores[i].item() > 0.1]
+            ranked = [self._indexed_skills[i] for i in top_indices if float(scores[i]) > 0.1]
             if not ranked:
                 return ""
 
-            # Format: SHORT skills (<=3 chars) in UPPER, longer ones in Title Case
             formatted = [_fmt_skill(s) for s in ranked]
             return ", ".join(formatted)
 
@@ -277,11 +253,8 @@ class SkillRanker:
         Strategy:
           1. Section skills (high precision) fill the first slots.
           2. RAG-ranked personal skills backfill remaining slots — but ONLY
-             if they are semantically close to the JD (score > 0.25).
+             if they are semantically close to the JD (score >= 0.25).
           3. Cap at top_k total.
-
-        This ensures the output always contains the JD's explicit requirements
-        AND highlights YOUR matching experience.
         """
         seen: set[str] = set()
         result: list[str] = []
@@ -299,27 +272,24 @@ class SkillRanker:
             return ", ".join(result)
 
         # --- Slot 2: RAG personal skills to fill remaining slots ---
-        if not self.is_available:
+        if not self.is_available or not jd_text.strip():
             return ", ".join(result) if result else ""
 
         try:
-            jd_embedding = self._model.encode(
-                jd_text[:1500],
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
-            scores = st_util.cos_sim(jd_embedding, self._skill_embeddings)[0]
-            k = min(top_k * 2, len(self.my_skills))  # over-fetch, then filter
-            top_indices = torch.topk(scores, k=k).indices.tolist()
+            jd_vec = self._normalize(self._embed_fn(jd_text[:1500]))
+            if jd_vec is None:
+                return ", ".join(result) if result else ""
+            scores = self._skill_embeddings @ jd_vec
+            k = min(top_k * 2, len(self._indexed_skills))
+            top_indices = np.argsort(-scores, kind='stable')[:k]
 
             for i in top_indices:
                 if len(result) >= top_k:
                     break
-                score = scores[i].item()
-                if score < 0.25:   # too low similarity → not really relevant
+                score = float(scores[i])
+                if score < 0.25:
                     continue
-                skill = self.my_skills[i]
+                skill = self._indexed_skills[i]
                 key = skill.lower()
                 if key not in seen:
                     seen.add(key)

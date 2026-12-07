@@ -45,10 +45,10 @@ Key Algorithms & Features:
      scaled by JD length (short JDs get up to 50% weight, long JDs get 15% min weight).
    - A Learning Engine checks for previously applied and accepted job descriptions with
      Jaccard-based similarity weighting (up to +15, replaces flat +5).
-   - Groq AI tiebreaker: when top-2 profiles score within 5% of each other, Groq LLM
-     adjudicates with a structured fit_score (up to +20 bonus points). The tight 5%
-     threshold is intentional — it ensures Groq is only called for genuine near-ties,
-     not for every run.
+   - Groq AI tiebreaker: when top-2 profiles are close (within 5% or 3.0 points,
+     and top score >= 5.0), Groq LLM adjudicates with a structured fit_score
+     (up to +20 bonus points). This ensures Groq is only called for genuine
+     near-ties on viable candidates, not for weak matches or every run.
 """
 import re
 import math
@@ -65,10 +65,18 @@ class ResumeMatcher:
         title = str(title or '').lower()
         if re.search(r'\bdevops\b|\bsite reliability\b|\bsre\b', title):
             return 'devops'
+        if re.search(
+            r'\bdata\s+(?:platform\s+)?engineer\b|\b(?:data\s+)?analytics\s+engineer\b|\betl\b.*\bengineer\b',
+            title,
+        ):
+            return 'data-engineer'
+        if re.search(
+            r'\b(?:cloud|platform|infra(?:structure)?)\s+(?:systems?\s+|devops\s+|reliability\s+)?(?:engineer|developer)\b',
+            title,
+        ):
+            return 'devops'
         if re.search(r'\barchitect\b', title):
             return 'architect'
-        if re.search(r'\bdata\s+(?:platform\s+)?engineer\b|\betl\b.*\bengineer\b', title):
-            return 'data-engineer'
         if re.search(r'\b(?:business|data|ba)\s+analyst\b|\banalytics\b', title):
             return 'analyst'
         if re.search(r'\bdata\s+scientist\b', title):
@@ -80,17 +88,22 @@ class ResumeMatcher:
         return ''
 
     def __init__(self, profiles, semantic_matcher=None, learning_engine=None,
-                 groq_scorer=None):
+                 groq_scorer=None, gen_score_cap: float = 12.0,
+                 unique_score_cap: float = 30.0):
         """
         profiles: list of dictionaries configuring the user's resumes
         semantic_matcher: (optional) SemanticResumeMatcher instance
         learning_engine: (optional) LearningEngine instance
         groq_scorer: (optional) GroqResumeScorer instance for LLM tiebreaking
+        gen_score_cap: maximum score contribution from general keywords
+        unique_score_cap: maximum score contribution from unique keywords
         """
         self.profiles = profiles
         self.semantic_matcher = semantic_matcher
         self.learning_engine = learning_engine
         self.groq_scorer = groq_scorer
+        self.gen_score_cap = max(0.0, float(gen_score_cap))
+        self.unique_score_cap = max(0.0, float(unique_score_cap))
         # Pre-compile must_have patterns once so _check_must_have() doesn't recompile per job
         # Bug 12 Fix: use a unique fallback key when profile id is None, so profiles without
         # an explicit id don't all collide on the same None slot (last-one-wins bug).
@@ -133,7 +146,9 @@ class ResumeMatcher:
             # This fixes the bug where "Java" in one paragraph + "Full Stack" in another
             # would false-trigger the "Java Full stack" exclude keyword.
             esc = re.escape(term).replace(r'\ ', r'[ \t]+')
-            if term[-1].isalpha() and not term.endswith('s'):
+            if re.search(r'(?:ss|sh|ch|x|z)$', term):
+                esc += r'(?:es)?'
+            elif term[-1].isalpha() and not term.endswith('s'):
                 esc += r's?'
             return esc
 
@@ -207,7 +222,7 @@ class ResumeMatcher:
             "dbt":                ["data build tool"],
             "dlt":                ["delta live tables"],
             "adls":               ["azure data lake", "data lake storage", "adls gen2"],
-            "snow flake":         ["snowflake", "snow-flake"],
+            "snowflake":          ["snow flake", "snow-flake"],
             "databricks":         ["unified analytics platform", "lakehouse platform"],
             "spark":              ["apache spark", "pyspark", "apache spark/pyspark"],
             "kafka":              ["apache kafka", "confluent kafka", "event streaming"],
@@ -393,7 +408,9 @@ class ResumeMatcher:
         return matched / total_job_kws
 
     def score_profiles(self, text, job_title: str = "", name_boost_mode: str = "off",
-                       job_id: str = None, minimum_ats_fit: float = 0.0):
+                       job_id: str = None, minimum_ats_fit: float = 0.0,
+                       gen_score_cap: float | None = None,
+                       unique_score_cap: float | None = None, full_bank: bool = False):
         """
         Takes raw job description text and returns ranked profiles.
         Uses TF weighted scoring with logarithmic scaling to prevent keyword stuffing bias.
@@ -413,11 +430,12 @@ class ResumeMatcher:
 
         self.semantic_matcher: (Optional) If provided, adds a semantic similarity boost.
         self.groq_scorer: (Optional) If provided, performs LLM tiebreaking when top-2
-                          profiles score within 20% of each other.
+                          profiles are close (<= 3.0 pts or <= 5% with top_score >= 5.0).
         """
         family = self._role_family(job_title)
-        same_role = [p for p in self.profiles if self._role_family(p.get('name', '')) == family] if family else []
-        matching_profiles = same_role or self.profiles
+        enabled_profiles = [p for p in self.profiles if p.get('enabled', True) is not False]
+        same_role = [p for p in enabled_profiles if self._role_family(p.get('name', '')) == family] if family and not full_bank else []
+        matching_profiles = same_role or enabled_profiles
         text_lower = text.lower()
 
         # 1. Harvest all distinct keywords into a universal set for optimized scanning
@@ -544,7 +562,26 @@ class ResumeMatcher:
                 kw = kw_by_idx[idx]
                 tf_map[kw] = tf_map.get(kw, 0) + 1
 
-        # 3. Mathematically evaluate each profile
+        # 3. Mathematically evaluate each profile with cross-bank IDF & precision damping
+        profile_kw_df = {}
+        bank_size = max(1, len(enabled_profiles))
+        if bank_size >= 2:
+            for p in enabled_profiles:
+                p_all = {
+                    str(k).strip().lower()
+                    for k in ((p.get('unique_keywords') or []) + (p.get('keywords') or []))
+                    if str(k).strip()
+                }
+                for kw in p_all:
+                    profile_kw_df[kw] = profile_kw_df.get(kw, 0) + 1
+        max_prof_idf = math.log(1.0 + bank_size) if bank_size >= 2 else 1.0
+
+        def _kw_idf_weight(kw: str) -> float:
+            if bank_size < 2 or not profile_kw_df:
+                return 1.0
+            df = profile_kw_df.get(kw, 1)
+            return 0.50 + 0.80 * (math.log(1.0 + bank_size / (1.0 + df)) / max_prof_idf)
+
         results = []
         for profile in matching_profiles:
             name      = profile.get('name', 'Unknown')
@@ -563,16 +600,24 @@ class ResumeMatcher:
             used_uni = set(kw for kw in uni_kws if kw in tf_map)
             used_gen = set(kw for kw in gen_kws if kw in tf_map)
 
-            # Algorithmic Weights (TF-IDF style)
-            uni_score   = sum(3.0 * math.log2(1 + tf_map[kw]) for kw in used_uni)
-            # A profile with hundreds of broad keywords must not win merely
-            # because it recognizes every incidental term in a long JD.
-            gen_score   = min(12.0, sum(1.0 * math.log2(1 + tf_map[kw]) for kw in used_gen))
+            # Algorithmic Weights (TF-IDF across profile bank) with configurable caps
+            uni_cap = max(0.0, float(self.unique_score_cap if unique_score_cap is None else unique_score_cap))
+            gen_cap = max(0.0, float(self.gen_score_cap if gen_score_cap is None else gen_score_cap))
+            raw_uni = sum(3.0 * _kw_idf_weight(kw) * math.log2(1 + tf_map[kw]) for kw in used_uni)
+            raw_gen = sum(1.0 * _kw_idf_weight(kw) * math.log2(1 + tf_map[kw]) for kw in used_gen)
+            # Mild bloat damping when a profile dumps >150 generic tags without losing
+            # cap compliance for concise profiles (single-profile tests unaffected).
+            bloat_factor = 1.0 if len(gen_kws) <= 150 else max(0.55, (150.0 / len(gen_kws)) ** 0.35)
+            uni_score   = min(uni_cap, raw_uni)
+            gen_score   = min(gen_cap, raw_gen * bloat_factor)
             kw_score    = uni_score + gen_score
 
             all_profile_kws = uni_kws + gen_kws
             coverage        = self._coverage_score(all_profile_kws, tf_map)
-            coverage_points = coverage * 10.0   # scale: max ~10 bonus points
+            # Precision-aware blend prevents a 1,900-keyword profile from inflating recall
+            profile_precision = len(used_uni | used_gen) / max(len(set(all_profile_kws)), 1)
+            coverage_eff = coverage if len(set(all_profile_kws)) <= 150 else (0.75 * coverage + 0.25 * profile_precision)
+            coverage_points = coverage_eff * 10.0   # scale: max ~10 bonus points
 
             # Blend: 75% TF-IDF + 25% coverage
             total_score = (kw_score * 0.75) + (coverage_points * 0.25)
@@ -612,9 +657,13 @@ class ResumeMatcher:
             if job_title:
                 affinity = round(self._name_affinity_score(name, job_title), 3)
 
-            # Mode selection
-            m_mode = profile.get('boost_mode', name_boost_mode) or name_boost_mode
-            m_mode = m_mode.strip().lower()
+            # Mode selection: explicit caller 'off' disables boost globally
+            caller_mode = str(name_boost_mode or 'high').strip().lower()
+            if caller_mode == "off":
+                m_mode = "off"
+            else:
+                m_mode = profile.get('boost_mode', name_boost_mode) or name_boost_mode
+                m_mode = m_mode.strip().lower()
 
             # Skip profile ONLY if zero keywords AND it doesn't have a high Name Match in "EXACT" mode
             is_good_name_match = (m_mode == "exact" and affinity >= 0.55)
@@ -661,6 +710,9 @@ class ResumeMatcher:
             median_score   = sorted_scores[len(sorted_scores) // 2] if sorted_scores else 1.0
 
             for r in results:
+                if str(name_boost_mode or '').strip().lower() == "off":
+                    r['boost_mode'] = "off"
+                    continue
                 # Per-profile mode, falling back to the caller's default
                 mode = r.get('profile_boost_mode', name_boost_mode) or name_boost_mode
                 mode = mode.strip().lower()
@@ -736,10 +788,13 @@ class ResumeMatcher:
                 top_score    = valid_results[0]['score']
                 second_score = valid_results[1]['score']
 
-                # Only fire Groq when scores are genuinely close (within 5%)
-                score_gap_pct = abs(top_score - second_score) / max(abs(top_score), 1.0)
-                if score_gap_pct <= 0.05:
+                # Only fire Groq for viable matches that are genuinely close
+                score_gap = abs(top_score - second_score)
+                score_gap_pct = score_gap / max(abs(top_score), 1.0)
+                if top_score >= 5.0 and (score_gap <= 3.0 or score_gap_pct <= 0.05):
                     try:
+                        from core.ats_intelligence import extract_requirements_excerpt
+                        llm_jd_excerpt = extract_requirements_excerpt(text, max_chars=2000) or text[:2000]
                         for r in valid_results[:2]:   # Groq scores only the top 2 contenders
                             p = next((p for p in self.profiles if p.get('id') == r.get('id')), None)
                             if not p:
@@ -748,7 +803,7 @@ class ResumeMatcher:
                             all_kws_list = (p.get('unique_keywords') or []) + (p.get('keywords') or [])
                             groq_result = self.groq_scorer.score_fit(
                                 job_title=job_title,
-                                job_description=text[:2000],
+                                job_description=llm_jd_excerpt,
                                 profile_name=r['name'],
                                 profile_keywords=all_kws_list,
                                 job_id=job_id
